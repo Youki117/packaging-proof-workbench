@@ -1,22 +1,85 @@
 import { compareFormulaCfu, compareFormulaIngredients, humanMark, inspectLines, resolveProofCategory } from './review.mjs';
 import {
   catalogFormatFindings, catalogGlyphSupersedes, catalogReviewRows, chooseEvidenceChecks,
-  confirmedNameFinding, contradictedCopy, copyReread, evidenceFinding, evidenceTargets,
+  confirmedNameFinding, contradictedCopy, copyReread, evidenceFinding, evidenceTargets, explicitProofName,
   foodCatalogReviewRows, formulaCoversModelIssue, intersectsBox, proofNameCandidates,
   recoveredCfuLines, repairReview, retainedReviewIssues, reviewCoverage, reviewSections,
   runEvidenceCheck, sectionReread, separatorReread
 } from './agent.mjs';
 import { patentIssues, reviewPatents } from './patents.mjs';
 
-export const AGENT_REVISION = 5;
+export const AGENT_REVISION = 6;
 export const MAX_ROUNDS = 7;
 export const MAX_CALLS = 16;
 export const PAGE_TIMEOUT_MS = 120_000;
+
+export function syncProjectReviewCategory(project, category) {
+  if (project.reviewCategory === category) return false;
+  project.reviewCategory = category;
+  project.issues = project.issues.filter(issue =>
+    issue.status !== 'pending' || issue.note || humanMark(issue) || Object.hasOwn(issue, 'conclusion'));
+  delete project.patentReview;
+  for (const page of project.pages) {
+    delete page.agentRevision;
+    delete page.agentRun;
+    delete page.agentTrace;
+    delete page.aiFailure;
+    delete page.evidenceChecks;
+    delete page.formulaMatches;
+    delete page.formulaRows;
+    delete page.formulaClaims;
+    delete page.formulaIngredients;
+  }
+  return true;
+}
 
 export function paddedRegion([x, y, w, h], padding) {
   const left = Math.max(0, x - padding);
   const top = Math.max(0, y - padding);
   return [left, top, Math.min(1, x + w + padding) - left, Math.min(1, y + h + padding) - top];
+}
+
+export async function verifyCopyFindings(findings, readCrops = async () => []) {
+  const candidates = findings.flatMap(finding => {
+    const check = copyReread(finding);
+    return check ? [{ finding, check }] : [];
+  });
+  const results = new Map();
+  const unclear = [];
+  for (let start = 0; start < candidates.length; start += 6) {
+    const batch = candidates.slice(start, start + 6);
+    const texts = await readCrops(batch.map(({ finding }) => finding));
+    for (const [index, { finding, check }] of batch.entries()) {
+      const { visual = '', ocr = [] } = typeof texts[index] === 'object' ? texts[index] : { visual: texts[index] };
+      const showsOriginal = read => {
+        const text = read.normalize('NFKC').replace(/\s+/gu, '');
+        return check.every(({ original, revised }) => revised && text.includes(original) && !text.includes(revised));
+      };
+      const originalReads = ocr.filter(showsOriginal);
+      const correctedReads = ocr.filter(read => contradictedCopy(check, read));
+      const confirmed = originalReads.length >= 2 || showsOriginal(visual) && !correctedReads.length;
+      const cleared = !confirmed && (correctedReads.length >= 2
+        || contradictedCopy(check, visual) && (!originalReads.length || correctedReads.length));
+      const read = confirmed ? originalReads[0] ?? visual : cleared ? correctedReads[0] ?? visual : visual;
+      if (cleared) {
+        results.set(finding.key, { state: 'cleared', read, ...(ocr.length && { visual, ocr }) });
+        continue;
+      }
+      const duplicate = !confirmed && unclear.some(other => intersectsBox(other.box, finding.box)
+        && other.rotation === finding.rotation);
+      results.set(finding.key, { state: confirmed ? 'confirmed' : duplicate ? 'merged' : 'unclear', read, ...(ocr.length && { visual, ocr }) });
+      if (!duplicate && !confirmed) unclear.push(finding);
+    }
+  }
+  const output = findings.flatMap(finding => {
+    const result = results.get(finding.key);
+    if (!result) return [finding];
+    if (result.state === 'cleared' || result.state === 'merged') return [];
+    if (result.state === 'confirmed') return [{ ...finding, title: '原图复读 · 核对文字', glyphVerified: true,
+      reason: '原图复读也读到「' + result.read + '」。' + finding.reason }];
+    return [{ ...finding, title: '回看原图确认字形', reason: '这处字形未能可靠复读，请打开原稿核实。' }];
+  });
+  return { findings: output, results };
 }
 
 // Fixed bug from v0.4.11: run.local[id] stores `.query`, not `.joined`.
@@ -59,7 +122,7 @@ export function evaluatePageFormula(page, formula, projectIssues, ocrRevision) {
   const current = new Set(findings.map(issue => issue.id));
   const claimText = text => text.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
   const stale = projectIssues.filter(issue => issue.pageId === page.id
-    && issue.status === 'pending' && !humanMark(issue) && !Object.hasOwn(issue, 'conclusion')
+    && issue.status === 'pending' && !issue.note && !humanMark(issue) && !Object.hasOwn(issue, 'conclusion')
     && (issue.source === 'formula' && !current.has(issue.id)
       || !issue.source && issue.title === '核对活菌数声称' && claims.some(claim =>
         claimText(claim.quote).startsWith(claimText(issue.quote)) && intersectsBox(claim.box, issue.box))));
@@ -370,16 +433,15 @@ export async function runVisionPreflight({
         }
       }
       const names = proofNameCandidates(lines);
+      const labels = lines.filter(line => explicitProofName(line.text));
+      const distinctLabels = new Set(labels.map(line => explicitProofName(line.text).replace(/\s+/gu, '')));
+      const nameLabels = distinctLabels.size > 1 ? labels.map(({ text, box, rotation }) => ({ quote: text, box, rotation, nameLabel: true })) : [];
       const separators = projectIssues.filter(issue => issue.pageId === page.id && !issue.source
         && issue.title === '核对成分间分隔符').map(issue => {
         const line = lines.find(item => intersectsBox(issue.box, item.box) && item.text.replace(/\s+/gu, '').includes(issue.quote));
         return { ...issue, separator: true, rotation: line?.rotation, alternate: line?.alternate };
       });
-      const typos = result.findings.flatMap(finding => {
-        const check = copyReread(finding);
-        return check ? [{ ...finding, check }] : [];
-      });
-      const samples = [...names, ...separators, ...typos].slice(0, 6).map(sample => ({
+      const samples = [...names, ...separators, ...nameLabels].slice(0, 6).map(sample => ({
         ...sample, image: deps.cropPhoto(paddedRegion(sample.box, sample.box[3] * .44), sample.rotation === 180, 4)
       })).filter(sample => sample.image);
       if (samples.length) {
@@ -388,7 +450,7 @@ export async function runVisionPreflight({
           allowRemote,
           crops: samples.map(sample => sample.image)
         }), signal);
-        run.verification = samples.map(({ quote, key, check }, i) => ({ quote, key, check, read: texts[i] }));
+        run.verification = samples.map(({ quote, box, nameLabel }, i) => ({ quote, box, nameLabel, read: texts[i] }));
         const nameReadings = names.map(name => texts[samples.findIndex(sample => sample.quote === name.quote && !sample.key)]);
         const verifiedName = confirmedNameFinding(page.id, names, nameReadings);
         samples.forEach(({ separator, image, alternate, ...issue }, index) => {
@@ -403,20 +465,49 @@ export async function runVisionPreflight({
           result.verified.push(verifiedName);
           for (const issue of existing.filter(supersededName)) result.clearedCopy.add(issue.id);
         }
-        let removedTypos = 0;
-        for (const { key, check, read } of run.verification) {
-          if (check && contradictedCopy(check, read)) {
-            result.clearedCopy.add(`${page.id}-ai-${key}`);
-            removedTypos += 1;
-          }
-        }
         result.findings = result.findings.filter(({ key, quote, reason }) => !result.clearedCopy.has(`${page.id}-ai-${key}`)
           && !supersededName({ quote, reason }));
-        trace.push(`回看原文 · ${samples.length} 处，排除 ${removedTypos} 条 OCR 疑点`);
+        trace.push('回看原文 · ' + samples.length + ' 处');
       }
     }
   } catch (error) {
     failures.push(signal.aborted ? `本轮达到 ${Math.round(timeoutMs / 1000)} 秒上限。` : error.message);
+  }
+  if (isCurrent()) {
+    const verified = await verifyCopyFindings(result.findings, async candidates => {
+      const regions = candidates.map(({ box, rotation }) => ({ box, rotate: rotation === 180, region: paddedRegion(box, box[3] * .35) }));
+      let visual = [];
+      try {
+        const crops = regions.map(({ region, rotate }) => deps.cropPhoto(region, rotate, 4));
+        const readable = crops.filter(Boolean);
+        if (readable.length) {
+          onProgress('正在回看字形 · ' + readable.length + ' 处');
+          const { texts } = await deps.callApi('/api/ai?mode=proof-text', JSON.stringify({ allowRemote, crops: readable }), signal);
+          let index = 0;
+          visual = crops.map(crop => crop ? texts[index++] : '');
+        }
+      } catch {
+        // Independent crop OCR can still confirm a read when the model call fails.
+      }
+      const output = [];
+      for (const [index, { box, region, rotate }] of regions.entries()) {
+        const reads = await Promise.allSettled([false, true].map(windows =>
+          deps.recognizeRegion(region, { rotate, windows, zoom: 4, signal })));
+        const ocr = new Map();
+        for (const read of reads) {
+          if (read.status !== 'fulfilled' || !read.value.engine) continue;
+          ocr.set(read.value.engine, read.value.lines.filter(line => intersectsBox(box, line.box)).map(line => line.text).join(' '));
+        }
+        output.push({ visual: visual[index], ocr: [...ocr.values()] });
+      }
+      return output;
+    });
+    result.findings = verified.findings;
+    run.copyVerification = Object.fromEntries(verified.results);
+    for (const [key, { state }] of verified.results) {
+      if (state === 'cleared' || state === 'merged') result.clearedCopy.add(page.id + '-ai-' + key);
+    }
+    if (verified.results.size) trace.push('回看字形 · ' + verified.results.size + ' 处');
   }
   const remaining = missing();
   if (remaining.length) failures.push(`尚待查证 ${remaining.length} 项：${remaining.map(item => item.title).join('、')}。`);

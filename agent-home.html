@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>包装审查 Agent 工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/web/tasks.css">
+  <link rel="stylesheet" href="/web/experiences.css">
+  <script type="module" src="/web/tasks.mjs"></script>
+</head>
+<body class="agent-shell">
+  <a class="skip" href="#main">跳到工作区</a>
+  <header class="agent-header">
+    <a class="wordmark" href="#tasks">包装审查工作台</a>
+    <nav aria-label="工作台导航">
+      <a id="nav-tasks" href="#tasks">审查任务</a>
+      <a id="nav-experiences" href="#experiences">审核经验</a>
+      <a href="/proof">原稿工作区</a>
+    </nav>
+    <span id="model-state">正在读取模型配置</span>
+  </header>
+  <main id="main" class="agent-main" tabindex="-1">
+    <p id="message" role="status" hidden></p>
+    <section id="tasks-view" aria-labelledby="tasks-heading">
+      <div class="section-heading">
+        <div><h1 id="tasks-heading">审查任务</h1><p>提交包装原稿和配方，回到这里查看证据与待办。</p></div>
+        <button type="button" class="primary" id="new-task">新建审查</button>
+      </div>
+      <div class="queue-toolbar">
+        <div id="job-filters" class="segmented" role="group" aria-label="筛选任务">
+          <button type="button" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" data-filter="pending" aria-pressed="false">待处理</button>
+          <button type="button" data-filter="running" aria-pressed="false">执行中</button>
+          <button type="button" data-filter="completed" aria-pressed="false">已完成</button>
+        </div>
+        <span id="job-count" class="subtle"></span>
+      </div>
+      <div id="jobs" aria-label="任务列表"></div>
+    </section>
+    <section id="detail-view" aria-labelledby="job-title" hidden>
+      <a class="back-link" href="#tasks">‹ 返回全部任务</a>
+      <div class="section-heading">
+        <div><h1 id="job-title"></h1><p id="job-subtitle"></p></div>
+        <div class="action-row">
+          <button type="button" id="new-revision">提交修订稿</button>
+          <button type="button" id="supplement">补资料 / 重审</button>
+          <a class="button-link" id="proof-link" href="/proof" title="在原稿工作区打开独立批注副本">打开批注副本</a>
+          <select id="report-kind" aria-label="导出内容"><option value="design">给设计的修改清单</option><option value="internal">内部审查与补证清单</option></select>
+          <button type="button" id="job-export">导出清单</button>
+        </div>
+      </div>
+      <div id="run-info" role="status"></div>
+      <div class="review-columns">
+        <section class="check-list" aria-labelledby="check-list-heading">
+          <div class="list-heading"><h2 id="check-list-heading">检查结果</h2><span id="check-count" class="subtle"></span></div>
+          <label class="check-filter">显示范围
+            <select id="check-filter">
+              <option value="open">待我处理</option><option value="change">需修改</option>
+              <option value="materials">需补证</option><option value="decided">已人工处理</option><option value="all">全部检查</option>
+            </select>
+          </label>
+          <div id="checks"></div>
+        </section>
+        <section id="evidence" class="evidence-pane" aria-label="证据与处理"></section>
+      </div>
+    </section>
+    <section id="experiences-view" hidden aria-label="审核经验"></section>
+  </main>
+  <dialog id="task-dialog" aria-labelledby="task-dialog-title">
+    <form id="task-form">
+      <div class="dialog-heading"><h2 id="task-dialog-title">新建审查</h2><button type="button" id="task-close" aria-label="关闭任务表单">×</button></div>
+      <p id="task-hint" class="subtle"></p>
+      <label id="proof-field">包装原稿 <input type="file" id="proof-files" name="proof" accept=".png,.jpg,.jpeg,.pdf" multiple required><small>可选择多个 PNG、JPG 或 PDF 文件。</small></label>
+      <label>配方表（选填）<input type="file" name="formula" id="formula-file" accept=".xlsx,.png,.jpg,.jpeg"><small>支持 Excel 和配方表图片。</small></label>
+      <label id="name-field">任务名称<input type="text" name="name" maxlength="120" placeholder="默认使用原稿文件名"></label>
+      <div class="form-pair">
+        <label>审查品类<select name="category"><option value="auto">自动识别</option><option value="food">普通食品</option><option value="pet">宠物饲料</option></select></label>
+        <label>工厂（选填）<input name="site" maxlength="80"></label>
+      </div>
+      <label>产品 / SKU（选填）<input name="product" maxlength="120"></label>
+      <label id="remote-field" class="checkbox-label" hidden><input type="checkbox" name="allowRemote" value="true"><span id="remote-label"></span></label>
+      <p id="form-error" role="alert" hidden></p>
+      <div class="form-actions"><button type="submit" class="primary" id="task-submit">提交审查</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

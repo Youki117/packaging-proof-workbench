@@ -1,4 +1,4 @@
-import { bounds, ingredientNames, inspectLines, isPetProof, matchQuote, readingBox, resolveProofCategory, rotateBox } from './review.mjs';
+import { bounds, findLabelField, ingredientNames, inspectLines, isPetProof, matchQuote, readingBox, resolveProofCategory, rotateBox } from './review.mjs';
 import { FOOD_LABEL_FIELDS, PET_EXTENDED_FIELDS, PET_PRODUCTION_FIELDS } from './rules.mjs';
 
 const compact = text => text.normalize('NFKC').replace(/\s+/gu, '');
@@ -63,6 +63,10 @@ export function proofNameCandidates(lines) {
   return [];
 }
 
+export function explicitProofName(text) {
+  return /^\s*(?:[【\[])?(?:产品名称|品名)[：:】\]]+[:：]?\s*(.{2,70})$/u.exec(text.trim())?.[1];
+}
+
 export function confirmedNameFinding(pageId, candidates, readings) {
   if (candidates.length !== 2 || !candidates.every(({ quote }, index) => compact(readings[index] ?? '').includes(quote))) return null;
   const [front, back] = candidates;
@@ -72,15 +76,27 @@ export function confirmedNameFinding(pageId, candidates, readings) {
 }
 
 export function copyReread(finding) {
-  if (finding.type !== 'copy' || finding.boxes?.length !== 1) return null;
-  const pair = /[“「『"]([^”」』"]{1,12})[”」』"]\s*(?:疑(?:似)?为|可能是|应为)\s*[“「『"]([^”」』"]{1,12})[”」』"]/u.exec(finding.reason);
-  if (!pair || pair[1] === pair[2] || !compact(finding.quote).includes(compact(pair[1]))) return null;
-  return { original: compact(pair[1]), revised: compact(pair[2]) };
+  if (!['copy', 'names'].includes(finding.type) || !(finding.box || finding.boxes?.[0])) return null;
+  if (finding.typo) return [{ original: compact(finding.typo.observed), revised: compact(finding.typo.expected) }];
+  const term = String.raw`[“「『"]([^”」』"]{1,24})[”」』"]`;
+  const join = String.raw`\s*(?:及|和|、)\s*`;
+  const relation = String.raw`\s*(?:是否为|疑(?:似)?为|可能是|应为|应改为|建议改为)\s*`;
+  const quote = compact(finding.quote);
+  const double = new RegExp(term + join + term + relation + term + join + term, 'u').exec(finding.reason);
+  const pairs = double ? [[double[1], double[3]], [double[2], double[4]]]
+    : Array.from(finding.reason.matchAll(new RegExp(term + relation + term, 'gu')), ([, before, after]) => [before, after]);
+  const checks = pairs.map(([before, after]) => ({ original: compact(before), revised: compact(after) }))
+    .filter(({ original, revised }) => original !== revised && quote.includes(original));
+  if (checks.length) return checks;
+  if (/错[别漏]?字|字形|误[写读认]|拼写|实际印刷|OCR.{0,25}(?:与.{1,12}不符|识别(?:有误|错误))/iu.test(finding.reason)) {
+    return [{ original: quote, revised: '' }];
+  }
+  return null;
 }
 
-export function contradictedCopy(check, read) {
+export function contradictedCopy(checks, read) {
   const text = compact(read ?? '');
-  return text.includes(check.revised) && !text.includes(check.original);
+  return checks.every(({ original, revised }) => revised && text.includes(revised) && !text.includes(original));
 }
 
 export function separatorReread(issue, text, alternate) {
@@ -235,8 +251,8 @@ export function foodCatalogReviewRows(block, section, items) {
     const box = sectionQuote(block, query)?.box ?? section.box;
     if (!matches.length) {
       return {
-        title, box, state: 'checked',
-        reason: '未落入新食品原料/特殊添加剂受限索引，按普通食品原料对照原稿核实。',
+        title, box, state: 'pending',
+        reason: '受限索引未给出名称依据，请查适用目录或已有材料。',
         reference: ''
       };
     }
@@ -244,7 +260,7 @@ export function foodCatalogReviewRows(block, section, items) {
     const alerts = [];
     if (top.foodcate && /不包括|仅限|不得|限量|范围/.test(top.foodcate)) alerts.push(`适用范围：${top.foodcate.slice(0, 60)}`);
     if (top.consumption && /≤|推荐|限量|天/.test(top.consumption)) alerts.push(`食用量提示：${top.consumption.slice(0, 50)}`);
-    const needsCheck = alerts.length > 0 || top.status === 'SPECIES MATCH' || top.status === 'FUZZY MATCH' || top.status === 'MULTIPLE MATCH';
+    const needsCheck = alerts.length > 0 || top.status !== 'EXACT MATCH';
     const reason = alerts.length
       ? `命中「${top.official_name}」：${alerts.join('；')}。请核对适用人群与警示标示。`
       : top.status === 'SPECIES MATCH'
@@ -322,14 +338,18 @@ function matchFieldGroup(title, fields, pages, anchorPattern) {
   const anchor = anchorPattern ? lines.find(line => anchorPattern.test(compact(line.text))) : undefined;
   return {
     title,
-    rows: fields.map(({ title: label, pattern, missing }) => {
-      const found = lines.find(line => pattern.test(compact(line.text)));
+    rows: fields.map(field => {
+      const { title: label, missing } = field;
+      const found = pages.map(page => {
+        const line = findLabelField(page.lines ?? [], field);
+        return line && { ...line, pageId: page.id };
+      }).find(Boolean);
       return {
         title: label,
         state: found ? 'checked' : 'pending',
         pageId: found?.pageId ?? anchor?.pageId ?? pages[0]?.id,
         box: (found ?? anchor)?.box,
-        reason: found ? `原稿识别到「${found.text}」，可定位查看。` : missing
+        reason: found ? `原稿识别到「${found.quote ?? found.text}」，可定位查看。` : missing
       };
     })
   };
@@ -370,17 +390,20 @@ export function foodReviewHandoff(pages, formula, revision) {
   }
   const claims = sourcePages.flatMap(page => page.formulaClaims ?? []);
   if (claims.length) groups.push({ title: '活菌数声称', rows: claims });
-  const unread = pages.filter(page => page.ocr !== 'done' || !page.lines?.length);
+  const unread = pages.filter(page => !scanned.includes(page) || page.agentRevision !== revision || page.aiFailure);
   if (unread.length) {
     groups.push({
       title: '未审版面',
       rows: unread.map(page => ({
         title: page.label, state: 'pending', pageId: page.id,
-        reason: page.ocr === 'blank' ? '此版面未识别到文字，请查看原稿。' : page.ocr === 'failed' ? '本机识别失败，可重试。' : '等待识别。'
+        reason: page.ocr === 'blank' ? '此版面未识别到文字，请查看原稿。'
+          : page.ocr === 'failed' ? '本机识别失败，可重试。'
+          : !scanned.includes(page) ? '等待识别。'
+          : page.agentRun || page.aiFailure ? '预审尚未完成。' : '尚未运行预审。'
       }))
     });
   }
-  groups.push(matchFieldGroup('基础标识（GB 7718）', FOOD_LABEL_FIELDS, sourcePages, /生产许可|配料|净含量/u));
+  groups.push(matchFieldGroup('基础标识（GB 7718）', FOOD_LABEL_FIELDS, scanned, /生产许可|配料|净含量/u));
   return groups;
 }
 
@@ -389,7 +412,7 @@ export function petReviewHandoff(pages, formula, revision) {
   if (!active.length) return [];
   const grouped = petSections.map(title => {
     const entries = active.flatMap(page => reviewSections(page.lines ?? [], true).filter(section => section.title === title)
-      .map(section => ({ page, section, read: page.agentRun.history.find(item => item.tool === 'look' && item.id === section.id && !item.error),
+      .map(section => ({ page, section, read: page.agentRun.history?.find(item => item.tool === 'look' && item.id === section.id && !item.error),
         rows: page.agentRun.catalogRows?.[section.id] })));
     const found = entries.filter(({ section, read }) => !section.search || read?.data?.joined);
     const position = found[0];
@@ -438,6 +461,8 @@ export function petReviewHandoff(pages, formula, revision) {
 export function reviewHandoff(pages, formula, revision, categoryOverride = 'auto') {
   const allLines = pages.flatMap(page => page.lines ?? []);
   const category = resolveProofCategory(allLines, categoryOverride);
+  if (category === 'unknown') return [{ title: '审查品类', rows: [{ title: '确认适用品类', state: 'pending',
+    reason: '当前证据不足以选择普通食品或宠物饲料的检查口径。' }] }];
   return category === 'pet'
     ? petReviewHandoff(pages, formula, revision)
     : foodReviewHandoff(pages, formula, revision);

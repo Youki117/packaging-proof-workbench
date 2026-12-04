@@ -124,8 +124,12 @@ export function anchoredFindings(result, lines) {
     if (!match) continue;
     const { boxes } = match;
     const key = createHash('sha256').update(JSON.stringify([row.type, row.first, row.last, quote])).digest('hex').slice(0, 24);
+    const { observed, expected } = row.typo ?? {};
+    const typo = typeof observed === 'string' && typeof expected === 'string' && compact(observed).length >= 2
+      && compact(expected).length >= 2 && observed.length <= 24 && expected.length <= 24
+      && compact(observed) !== compact(expected) && quote.includes(compact(observed)) ? { observed, expected } : undefined;
     findings.set(key, { key, type: row.type, title: titles[row.type], quote: row.quote.trim(), reason,
-      rotation: cited[0].rotation, boxes, box: boxes.length ? bounds(boxes.map(box => ({ box }))) : bounds(cited) });
+      rotation: cited[0].rotation, boxes, box: boxes.length ? bounds(boxes.map(box => ({ box }))) : bounds(cited), ...(typo && { typo }) });
   }
   return [...findings.values()];
 }
@@ -331,7 +335,7 @@ export async function visionReviewStep(config, input, lines, options = {}) {
 要调用工具时只返回 {"actions":[{"tool":"look|catalog|reread|formula","id":1}]}。每轮最多六个动作，独立动作可以同时请求，formula 不需 id。remaining 是必须完成的检查，含影响配方的未读清指数及同表相邻分档。history 中已成功的动作不用重复，失败动作可重试一次。复读后仍看不清的项目留待人工。
 图像是整稿缩览和已读的高清局部。history 是工具实际结果。目录或配方没有证据的项目不下结论。工具已查证的名称、下标和希腊字母字形不再报告，OCR 数字不能反映实际排版。你的最终 findings 只补充有明确原文证据、需要人工复核的其他疑点，最多十条。找不到可复核问题时返回空数组。不能根据 OCR 断定包装缺字、缺证照、指数格式或文案违法。引用具体单项或词语。完成时只返回 {"findings":[{"type":"copy|claims|names","first":1,"last":1,"quote":"OCR 中连续的原文","reason":"核对什么及为什么"}]}。行号从 1 开始，最多连续 4 行。${finish ? '本轮是最后一轮，只返回 findings。' : ''}`;
   const content = [
-    { type: 'text', text: instructions },
+    { type: 'text', text: instructions + '\n怀疑错别字时，在该条 finding 增加 "typo":{"observed":"OCR 中需要复读的词","expected":"参考写法"}。两词各 2 至 24 字，保留相同上下文，observed 须为 quote 的一部分。程序会裁切原图复读，请记为待核实。' },
     { type: 'image_url', image_url: { url: overview } },
     ...crops.flatMap(({ id, image }) => [
       { type: 'text', text: `工具 look 返回的第 ${id} 栏高清区（已按阅读方向显示）` },

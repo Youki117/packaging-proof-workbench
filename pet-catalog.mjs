@@ -141,6 +141,13 @@ class CatalogResolver {
     this.secondary = new Map();
     this.patterns = [];
     for (const r of this.records) {
+      // A label can give the vitamin number first and the chemical form in brackets.
+      // Match both parts so two salts of the same vitamin remain distinguishable.
+      const pair = splitTrailingQualifier(r.canonical_name);
+      if (r.requires_subscript && /^维生素[A-EK][0-9]+$/u.test(pair.qualifier?.normalize('NFKC') ?? '')) {
+        const reversed = matchKey(pair.qualifier + '（' + pair.base + '）');
+        if (!r.match_keys.some(k => k.key === reversed)) r.match_keys.push({ key:reversed, kind:'canonical' });
+      }
       for (const k of r.match_keys) {
         if (!this.primary.has(k.key)) this.primary.set(k.key, []);
         this.primary.get(k.key).push({ id: r.id, kind: k.kind });

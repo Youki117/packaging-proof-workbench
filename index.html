@@ -9,10 +9,11 @@
 </head>
 <body>
   <a class="skip" href="#viewer">跳到包装原稿</a>
-  <header class="topbar" title="包装审查工作台 0.5.0">
+  <header class="topbar" title="包装审查工作台 0.6.0" data-version="0.6.0">
     <div class="brand">
       <div class="brand-row">
-        <h1>包装审查工作台</h1>
+        <a href="/" id="agent-home">返回审查任务</a>
+        <h1>原稿工作区</h1>
         <select id="category-select" class="category-select" aria-label="审查品类" title="切换普通食品或宠物饲料审查规则与目录">
           <option value="auto">品类：自动识别</option>
           <option value="food">品类：普通食品</option>
@@ -29,6 +30,7 @@
         <button id="load-sample" hidden>打开样稿</button>
       </div>
       <input id="files" type="file" accept=".png,.jpg,.jpeg,.pdf" multiple hidden>
+      <input id="revision-files" type="file" accept=".png,.jpg,.jpeg,.pdf" multiple hidden>
       <input id="formula-file" type="file" accept=".xlsx,.png,.jpg,.jpeg" hidden>
       <input id="bundle-file" type="file" accept=".json,.workbench.json" hidden>
       <div class="tool-group" role="group" aria-label="AI 审查">
@@ -36,6 +38,10 @@
         <button id="ai-review" hidden>AI 复核本页</button>
       </div>
       <div class="tool-group export-tools" role="group" aria-label="导出审查成果">
+        <select id="export-placement" aria-label="回稿意见排版">
+          <option value="near">就近标注</option>
+          <option value="footer">全部底部</option>
+        </select>
         <button id="export-image" class="primary" title="导出完整原图和已确认的修改意见" disabled>导出完整回稿</button>
         <button id="export" title="导出整稿的修改与待查证意见" disabled>导出修改清单</button>
       </div>
@@ -92,6 +98,7 @@
         <button data-panel="findings" aria-pressed="true">疑点 <span id="pending-count">0</span></button>
         <button data-panel="catalog" aria-pressed="false">名称查证</button>
         <button data-panel="decisions" aria-pressed="false">修改清单 <span id="kept-count">0</span></button>
+        <button id="revision-tab" data-panel="revision-review" aria-pressed="false" hidden>修订复核</button>
       </div>
       <section id="findings" class="review-body">
         <details id="handoff" class="handoff" hidden>
@@ -108,7 +115,9 @@
             <span id="detail-status"></span>
           </div>
           <div id="issue-evidence" class="issue-evidence" aria-label="疑点证据" tabindex="0">
+            <p id="issue-source"></p>
             <blockquote id="detail-quote" hidden></blockquote>
+            <blockquote id="original-reason" aria-label="机器原建议" hidden></blockquote>
             <details id="ocr-versions" hidden>
               <summary>对照整页识别文字</summary>
               <blockquote id="ocr-baseline"></blockquote>
@@ -163,6 +172,46 @@
       <section id="decisions" class="review-body utility" hidden>
         <div id="decisions-list"></div>
       </section>
+      <section id="revision-review" class="review-body utility" aria-labelledby="revision-heading" hidden>
+        <div class="revision-heading">
+          <h3 id="revision-heading"></h3>
+          <button id="open-previous-version" type="button" hidden>打开上一稿</button>
+        </div>
+        <p id="revision-summary" role="status"></p>
+        <div id="revision-detail" hidden>
+          <label for="revision-item">待复核意见</label>
+          <select id="revision-item"></select>
+          <p id="revision-source"></p>
+          <blockquote id="revision-advice"></blockquote>
+          <p id="revision-quote" hidden></p>
+          <label for="revision-page">本稿对应版面</label>
+          <select id="revision-page"></select>
+          <div class="revision-comparison">
+            <figure>
+              <figcaption>原意见对应局部</figcaption>
+              <div id="revision-before" hidden></div>
+              <p id="revision-before-empty" class="empty">无原图局部。</p>
+            </figure>
+            <figure>
+              <figcaption>本稿局部</figcaption>
+              <div id="revision-after" hidden></div>
+              <p id="revision-after-empty" class="empty"></p>
+            </figure>
+          </div>
+          <p id="revision-evidence" role="status"></p>
+          <blockquote id="revision-new-text" aria-label="本稿识别原文" hidden></blockquote>
+          <div class="decision-buttons">
+            <button id="revision-locate" type="button">定位本稿</button>
+            <button id="revision-position" type="button" aria-pressed="false">框选本稿位置</button>
+          </div>
+          <p id="revision-decision" role="status"></p>
+          <div class="decision-buttons">
+            <button id="revision-accept" class="primary" type="button">确认已核实</button>
+            <button id="revision-followup" type="button">需继续修改</button>
+            <button id="revision-undo" type="button" hidden>恢复待核对</button>
+          </div>
+        </div>
+      </section>
     </aside>
   </div>
   <dialog id="note-dialog">
@@ -189,6 +238,8 @@
     <div class="dialog-actions projects-actions">
       <button id="export-bundle" type="button">导出当前工程</button>
       <button id="import-bundle" type="button">导入工程备份</button>
+      <button id="export-review-feedback" type="button" title="导出本机工作台自动积累的审核反馈">导出审核反馈</button>
+      <button id="import-revision" type="button" title="从本系列最新稿导入修订版，继承需核对的意见">导入修订稿</button>
       <button id="new-project-import" type="button" class="primary">导入新稿件</button>
     </div>
   </dialog>

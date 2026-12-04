@@ -58,7 +58,7 @@ export function bounds(lines) {
 }
 
 const compactText = text => text.normalize('NFC').replace(/\s+/gu, '');
-const cfuClaimScope = /(\d+(?:\.\d+)?)亿(?:CFU|活(?:性)?菌)?\/(盒|袋|条|支|瓶|g|克)(?![a-z])/iu;
+const cfuClaimScope = /(\d+(?:\.\d+)?)亿(?:CFU|活(?:性)?菌)?\/(盒|袋|条|支|包|瓶|kg|千克|g|克)(?![a-z])/iu;
 
 export function isPetProof(lines) {
   return detectProofCategory(lines) === 'pet';
@@ -291,10 +291,57 @@ export function inspectLines(lines, pageId, options = {}) {
       precise('copy', joined.title, joined.reason, joined.quote);
     } else if (pet) {
       const separator = /CFU\/g[)）](?:[\p{Script=Han}]{2,12}(?:杆菌|球菌|酵母))/iu.exec(compact);
-      if (separator) precise('copy', '核对成分间分隔符', '两项成分之间疑似缺少分隔符，请对照原稿。', separator[0]);
+      if (separator) precise('copy', '核对成分间分隔符', '两项成分之间疑似缺少分隔符。请对照原稿，确认后补顿号。', separator[0]);
     }
   });
   return findings;
+}
+
+export function findLabelField(lines, { title, pattern }) {
+  if (title === '营养成分表') return nutritionTables(lines).find(table => table.energy)?.energy;
+  const found = lines.find(line => pattern.test(line.text.normalize('NFKC').replace(/\s+/gu, '')));
+  if (title === '配料表' && !found) return inspectLines(lines, 'field').find(issue =>
+    issue.title === '核对配料名称' && issue.lineIndexes && issue.query?.trim() && !issue.baselineQuote);
+  return found;
+}
+
+export function nutritionTables(lines) {
+  const cells = lines.filter(line => line.box?.length === 4)
+    .map(line => ({ line, text: compactText(line.text).normalize('NFKC'), box: readingBox(line) }));
+  const center = ([x, y, w, h]) => [x + w / 2, y + h / 2];
+  return cells.filter(({ text }) => text === '营养成分表').map(heading => {
+    const [hx, hy] = center(heading.box);
+    const [,, hw, hh] = heading.box;
+    const below = cells.filter(cell => {
+      const [cx, cy] = center(cell.box);
+      return cell.line.rotation === heading.line.rotation && cy > hy && cy <= hy + hh * 9 && Math.abs(cx - hx) <= hw * 1.9;
+    });
+    const row = label => {
+      const [lx, ly] = center(label.box);
+      return below.filter(cell => {
+        const [cx, cy] = center(cell.box);
+        return cx > lx && cx - lx <= hw * 2.2 && Math.abs(cy - ly) <= Math.min(cell.box[3], label.box[3]) * .52;
+      });
+    };
+    const energy = below.find(({ text }) => /^能量(?:[:：]?\d+(?:\.\d+)?(?:kj|千焦))?$/iu.test(text));
+    if (!energy) return { heading: heading.line };
+    if (/^能量[:：]?\d/u.test(energy.text)) return { heading: heading.line, energy: energy.line };
+    const energyRow = row(energy);
+    const amount = energyRow.find(({ text }) => /^\d+(?:\.\d+)?(?:kj|千焦)/iu.test(text));
+    if (amount) return { heading: heading.line, energy: {
+      text: energy.line.text + ' ' + amount.line.text, box: bounds([energy.line, amount.line]), rotation: energy.line.rotation
+    } };
+    const unit = energyRow.find(({ text }) => /^(?:kj|千焦(?:\(kj\))?)$/iu.test(text));
+    const otherRows = below.filter(({ text }) => /^(?:蛋白质|(?:饱和)?脂肪|碳水化合物|糖|钠)$/u.test(text)).map(row);
+    const unitsOnly = otherRows.map(cells => cells.find(({ text }) => /^(?:m?g|毫?克(?:\(m?g\))?)$/iu.test(text))).filter(Boolean);
+    const anyValue = [energyRow, ...otherRows].some(cells => cells.some(({ text }) => /^\d/u.test(text)))
+      || below.some(({ text }) => /^(?:蛋白质|(?:饱和)?脂肪|碳水化合物|糖|钠)[:：]?\d/u.test(text));
+    if (unit && unitsOnly.length >= 2 && !anyValue) {
+      const evidence = [heading, energy, unit, ...unitsOnly].map(cell => cell.line);
+      return { heading: heading.line, empty: { text: '营养成分表 · ' + [energy, unit, ...unitsOnly].map(cell => cell.line.text).join(' · '), box: bounds(evidence) } };
+    }
+    return { heading: heading.line };
+  });
 }
 
 const cfuName = text => compactText(text).normalize('NFKC').toLowerCase();
@@ -310,11 +357,12 @@ function parseNetWeights(entry) {
   return totalGrams > 0 ? { totalGrams, packGrams } : null;
 }
 
-function compareCfuClaims(lines, pageId, rows, formula, complete) {
+export function compareCfuClaims(lines, pageId, rows, formula, complete, weightLines = lines) {
   const display = lines.map(line => line.text.normalize('NFKC').replace(/\s+/gu, ''));
   const parsedWeights = display.map(parseNetWeights);
-  const proofTotalWeights = new Set(parsedWeights.filter(Boolean).map(item => item.totalGrams));
-  const proofPackWeights = new Set(parsedWeights.filter(item => item?.packGrams > 0).map(item => item.packGrams));
+  const allWeights = weightLines.map(line => parseNetWeights(cfuName(line.text)));
+  const proofTotalWeights = new Set(allWeights.filter(Boolean).map(item => item.totalGrams));
+  const proofPackWeights = new Set(allWeights.filter(item => item?.packGrams > 0).map(item => item.packGrams));
   const ready = complete && rows.length > 0 && rows.every(row => row.state !== 'pending' && Number.isFinite(row.value));
   const perGram = rows.reduce((sum, row) => sum + row.value, 0);
   const claims = [];
@@ -326,9 +374,10 @@ function compareCfuClaims(lines, pageId, rows, formula, complete) {
     const box = matchQuote([line], claim[0])?.boxes[0] ?? line.box;
     const key = { pageId, box, quote: claim[0], title: claim[0] };
     const unitKind = explicit ? explicit[2].toLowerCase() : 'box_implicit';
-    const isPerPack = ['袋', '条', '支'].includes(unitKind);
+    const isPerPack = ['袋', '条', '支', '包'].includes(unitKind);
     const isPerBox = unitKind === '盒' || unitKind === 'box_implicit' || unitKind === '瓶';
-    let grams = 1;
+    const perKg = ['kg', '千克'].includes(unitKind);
+    let grams = perKg ? 1000 : 1;
     if (unitKind === 'box_implicit') {
       const [x, y, w, h] = readingBox(line);
       const nearbyWeights = new Set(parsedWeights.flatMap((entry, ordinal) => {
@@ -355,8 +404,8 @@ function compareCfuClaims(lines, pageId, rows, formula, complete) {
     const declared = Number(claim[1]);
     const formulaTotal = formula.rows.reduce((sum, row) => sum + row.perGram, 0) * grams / 1e8;
     const matches = value => Math.abs(value - declared) <= Math.max(1, declared, value) * 1e-9;
-    const scopeLabel = isPerPack ? `每${unitKind}` : isPerBox ? '整盒' : '每克';
-    const printed = `背标 ${rows.length} 项合计 ${billion(perGram)}${isPerBox || isPerPack
+    const scopeLabel = isPerPack ? `每${unitKind}` : isPerBox ? (unitKind === '瓶' ? '每瓶' : '整盒') : perKg ? '每千克' : '每克';
+    const printed = `背标 ${rows.length} 项合计 ${billion(perGram)}${perKg ? `，折算为每千克 ${Number(total.toPrecision(12))} 亿 CFU` : ''}${isPerBox || isPerPack
       ? `，按${explicit ? '' : '同面'}净含量 ${grams} g 折算为${scopeLabel} ${Number(total.toPrecision(12))} 亿 CFU` : ''}`;
     if (matches(total) && matches(formulaTotal)) {
       if (explicit) claims.push({ ...key, state: 'checked', reason: `${printed}。与配方和包装声称一致。` });
@@ -387,13 +436,13 @@ export function compareFormulaCfu(lines, pageId, formula, localBlocks = [], prev
         return i === 0 && /^(?:添加剂组成|配料表?)$/.test(content) ? '' : content;
       });
       const joined = text.join('');
-      for (const match of joined.matchAll(/([\p{Script=Han}]{2,24}(?:[a-z][a-z\d-]*?\d[a-z\d-]*?)?)([(（]?)(\d+(?:\.\d+)?)[×x*]10(?:\^?(\d{1,2})|([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})|[°º]?)(?:CFU\/g)([)）]?)/giu)) {
-        const [quote, name, opening, coefficient, plain, superDigits, closing] = match;
+      for (const match of joined.matchAll(/([\p{Script=Han}]{2,24}(?:[a-z][a-z\d-]*?\d[a-z\d-]*?)?)([(（]?)(\d+(?:\.\d+)?)[×x*]10(?:\^?(\d{1,2})|([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})|[°º]?)CFU\/(kg|千克|g|克)(?![a-z])([)）]?)/giu)) {
+        const [quote, name, opening, coefficient, plain, superDigits, unit, closing] = match;
         if (Boolean(opening) !== Boolean(closing) || (!opening && /[A-Za-z\d]$/u.test(name))) continue;
         const exponent = Number(plain ?? superDigits?.normalize('NFKC'));
         if (exponent > 20) continue;
         const key = cfuName(name);
-        const perGram = Number.isFinite(exponent) ? Number(coefficient) * 10 ** exponent : null;
+        const perGram = Number.isFinite(exponent) ? Number(coefficient) * 10 ** exponent / (/^(?:kg|千克)$/iu.test(unit) ? 1000 : 1) : null;
         let offset = 0;
         const cited = block.filter((_, index) => {
           const start = offset;
@@ -443,7 +492,7 @@ export function compareFormulaCfu(lines, pageId, formula, localBlocks = [], prev
       return { ...entry, box: evidence.box, reason: '配方和包装的菌株号未完全对应。', issue };
     }
     const [[perGram, evidence]] = valid;
-    const result = { ...entry, box: evidence.box, value: perGram, reason: `包装 ${billion(perGram)}，配方 ${entry.expected}。` };
+    const result = { ...entry, box: evidence.box, quote: evidence.quote, value: perGram, reason: `包装 ${billion(perGram)}，配方 ${entry.expected}。` };
     if (Math.abs(perGram - row.perGram) <= Math.max(perGram, row.perGram) * 1e-9) return { ...result, state: 'checked' };
     const issue = { ...evidence, id: `${pageId}-formula-${key}-${perGram}-${row.perGram}`, pageId, type: 'copy',
       source: 'formula', title: '核对活菌数与配方差异', status: 'pending', note: '',
@@ -451,31 +500,31 @@ export function compareFormulaCfu(lines, pageId, formula, localBlocks = [], prev
     return { ...result, state: 'difference', issue };
   });
   const claims = compareCfuClaims(lines, pageId, rows, { ...formula, rows: cfuRows }, counts.size === rows.length);
-  return { findings: [...rows, ...claims].flatMap(row => row.issue ? [row.issue] : []),
+  return { observedNames: [...counts.keys()], findings: [...rows, ...claims].flatMap(row => row.issue ? [row.issue] : []),
     matched: rows.filter(row => row.state !== 'pending').map(row => row.key), rows, claims };
 }
 
 export function compareFormulaIngredients(lines, pageId, formula, localQueries = []) {
   const list = formula?.ingredients ?? [];
   if (!list.length) return [];
-  const sections = inspectLines(lines, pageId).filter(item => item.type === 'names' && item.query);
-  const poolText = [
-    ...sections.map(item => item.query),
-    ...localQueries
-  ].join('、');
-  const normalizedPool = cfuName(poolText).replace(/[（()）]/g, '');
-  const anchorBox = sections[0]?.box;
+  const sections = inspectLines(lines, pageId).filter(item => item.lineIndexes && item.query);
+  const localNames = new Set(localQueries.flatMap(query => ingredientNames(query).filter(item => !item.parents.length).map(item => cfuName(item.query))));
   return list.map(row => {
-    const key = cfuName(row.name).replace(/[（()）]/g, '');
-    const found = key.length >= 2 && normalizedPool.includes(key);
+    const key = cfuName(row.name);
+    const found = sections.find(section => !section.baselineQuote && ingredientNames(section.query)
+      .some(item => !item.parents.length && cfuName(item.query) === key));
+    const location = found && matchQuote(found.lineIndexes.map(index => lines[index]), row.name)?.boxes?.[0];
     return {
       title: row.name,
       cell: row.cell,
       expected: row.amount || '',
       pageId,
-      box: anchorBox,
+      box: location ?? found?.box ?? sections[0]?.box,
+      quote: found?.quote ?? sections[0]?.quote,
       state: found ? 'checked' : 'pending',
-      reason: found ? '包装配料/成分栏已识别到该配方成分。' : '未在包装配料/成分栏直接匹配到该配方成分，请对照原稿确认是否存在漏标或别名写法。'
+      reason: found ? '原稿配料栏有完整的独立名称，本项仅核对名称出现。' : localNames.has(key)
+        ? '局部复读出现此名称，尚缺能定位并相互印证的完整配料栏。'
+        : '未在包装配料栏直接匹配到独立名称，请查完整原稿、复合配料和别名依据。'
     };
   });
 }

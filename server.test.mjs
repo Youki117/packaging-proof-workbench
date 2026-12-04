@@ -46,6 +46,7 @@ test('server supports chunked POST bodies, enforces CSRF/Host guards, exposes mu
   const badRegister = join(dir, 'patent-register.local.json');
   await writeFile(badRegister, JSON.stringify({ version: '测试台账', patents: [{ no: 'ZL202400000001.1', strains: ['Demo1'], certificate: 'cert.pdf' }] }));
   const server = createWorkbenchServer({
+    dataDir: dir,
     patentRegisterPath: badRegister,
     modelConfig: {
       url: new URL('http://192.168.3.100:10830/v1/chat/completions'),

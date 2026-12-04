@@ -1,4 +1,5 @@
 import { annotationBoxes, conclusion, humanMark, issueNumber, rotateBox } from '../review.mjs';
+import { blankMap, placeCaptions, wrapCaption } from './markup-layout.mjs';
 import { $, downloadBlob, make } from './utils.mjs';
 
 const cameraPadding = 20;
@@ -322,6 +323,7 @@ export function createViewer({
     $('crop').setAttribute('aria-pressed', String(mode === 'ocr'));
     $('add-note').setAttribute('aria-pressed', String(mode === 'note'));
     $('redraw').setAttribute('aria-pressed', String(mode === 'redraw'));
+    $('revision-position').setAttribute('aria-pressed', String(mode === 'revision'));
     $('selection').hidden = true;
     showNotice(mode === 'ocr' ? '在原稿上拖一个框，重新识别区域内的文字。按 Esc 取消。'
       : mode ? '在原稿上拖框标出位置。按 Esc 取消。' : '');
@@ -356,7 +358,7 @@ export function createViewer({
       Math.abs(first[0] - last[0]), Math.abs(first[1] - last[1])];
   }
 
-  async function exportImage(project, page, issues) {
+  async function exportImage(project, page, issues, placement = 'near') {
     if (!proofSize || !issues.length) return;
     const proof = getProof();
     const title = `${project.name} · ${page.label}`;
@@ -370,50 +372,82 @@ export function createViewer({
     const lineHeight = Math.ceil(font * 1.5);
     const context = result.getContext('2d');
     const fontStyle = `${font}px "Microsoft YaHei UI", sans-serif`;
-    context.font = fontStyle;
-    const captions = [title, ...issues.map(issue => `${issueNumber(issue)}  ${conclusion(issue) || issue.title}`)];
-    const rows = captions.map(text => {
-      const lines = [''];
-      for (const character of text.replace(/\r\n/g, '\n')) {
-        const last = lines.length - 1;
-        if (character === '\n') lines.push('');
-        else if (context.measureText(lines[last] + character).width > result.width - 2 * padding) lines.push(character);
-        else lines[last] += character;
-      }
-      return lines;
-    });
-    result.height = height + 2 * padding + rows.reduce((total, lines) => total + (lines.length + .5) * lineHeight, 0);
     try {
+      const markFont = Math.max(12, Math.round(width / 150));
+      const markFontStyle = `700 ${markFont}px "Segoe UI", sans-serif`;
+      const colors = getComputedStyle(stage);
+      const pixelBox = ([x, y, w, h]) => [x * width, y * height, w * width, h * height];
+      const labelHeight = markFont + 4;
+      const marks = [];
+      const captions = [];
+      context.font = markFontStyle;
+      for (const issue of issues) {
+        const human = humanMark(issue);
+        const number = issueNumber(issue);
+        const color = colors.getPropertyValue(human ? '--human-mark' : '--auto-mark').trim();
+        const labelWidth = context.measureText(number).width + 8;
+        const boxes = annotationBoxes(issue).map(pixelBox);
+        for (const box of boxes) {
+          const [x, y, , h] = box;
+          const labelX = Math.min(width - labelWidth, x);
+          const labelY = y >= labelHeight ? y - labelHeight : Math.min(height - labelHeight, y + h);
+          marks.push({ box, label: [labelX, Math.max(0, labelY), labelWidth, labelHeight], number, color, human });
+        }
+        captions.push({ text: `${number}  ${conclusion(issue) || issue.title}`, anchor: boxes[0], color });
+      }
+      let placed = [];
+      let remaining = captions;
+      const nearFont = Math.max(14, Math.round(width / 92));
+      const nearLineHeight = Math.ceil(nearFont * 1.45);
+      const nearFontStyle = `${nearFont}px "Microsoft YaHei UI", sans-serif`;
+      if (placement === 'near') {
+        const map = make('canvas');
+        const scale = Math.min(1, 1200 / Math.max(width, height));
+        map.width = Math.max(1, Math.round(width * scale));
+        map.height = Math.max(1, Math.round(height * scale));
+        const raster = map.getContext('2d', { willReadFrequently: true });
+        raster.fillStyle = '#fff';
+        raster.fillRect(0, 0, map.width, map.height);
+        raster.drawImage(proof, 0, 0, map.width, map.height);
+        const isBlank = blankMap(raster.getImageData(0, 0, map.width, map.height).data, map.width, map.height);
+        const blocked = [
+          ...marks.flatMap(mark => [mark.box, mark.label]),
+          ...(page.lines ?? []).filter(line => Array.isArray(line?.box) && line.box.length === 4).map(line => pixelBox(line.box))
+        ];
+        context.font = nearFontStyle;
+        ({ placed, remaining } = placeCaptions({ captions, width, height, blocked, isBlank, font: nearFont,
+          lineHeight: nearLineHeight, measure: text => context.measureText(text).width }));
+      }
+      context.font = fontStyle;
+      const rows = [title, ...remaining.map(caption => caption.text)].map(text =>
+        wrapCaption(text, result.width - 2 * padding, line => context.measureText(line).width));
+      result.height = Math.ceil(height + 2 * padding + rows.reduce((total, lines) => total + (lines.length + .5) * lineHeight, 0));
       context.fillStyle = '#fff';
       context.fillRect(0, 0, result.width, result.height);
       context.drawImage(proof, offset, 0, width, height);
-      context.font = fontStyle;
-      const markFont = Math.max(12, Math.round(width / 150));
-      const colors = getComputedStyle(stage);
-      for (const issue of issues) {
-        const human = humanMark(issue);
-        const color = colors.getPropertyValue(human ? '--human-mark' : '--auto-mark').trim();
-        context.font = `700 ${markFont}px "Segoe UI", sans-serif`;
-        const number = issueNumber(issue);
-        const labelWidth = context.measureText(number).width + 8;
-        const labelHeight = markFont + 4;
-        for (const [left, top, w, h] of annotationBoxes(issue)) {
-          const x = offset + left * width;
-          const y = top * height;
-          const stroke = Math.max(1.25, width / 2300);
-          context.lineWidth = stroke + 1.5;
-          context.strokeStyle = '#27212c';
-          context.strokeRect(x, y, w * width, h * height);
-          context.lineWidth = stroke;
-          context.strokeStyle = color;
-          context.strokeRect(x, y, w * width, h * height);
-          const labelX = Math.min(result.width - labelWidth, x);
-          const labelY = y >= labelHeight ? y - labelHeight : Math.min(height - labelHeight, y + h * height);
-          context.fillStyle = color;
-          context.fillRect(labelX, Math.max(0, labelY), labelWidth, labelHeight);
-          context.fillStyle = human ? '#fff' : '#211e34';
-          context.fillText(number, labelX + 4, Math.max(0, labelY) + markFont);
-        }
+      context.font = markFontStyle;
+      const stroke = Math.max(1.25, width / 2300);
+      for (const { box: [x, y, w, h], label: [lx, ly, lw, lh], number, color, human } of marks) {
+        context.lineWidth = stroke + 1.5;
+        context.strokeStyle = '#27212c';
+        context.strokeRect(offset + x, y, w, h);
+        context.lineWidth = stroke;
+        context.strokeStyle = color;
+        context.strokeRect(offset + x, y, w, h);
+        context.fillStyle = color;
+        context.fillRect(offset + lx, ly, lw, lh);
+        context.fillStyle = human ? '#fff' : '#211e34';
+        context.fillText(number, offset + lx + 4, ly + markFont);
+      }
+      context.font = nearFontStyle;
+      for (const { box: [x, y, w, h], lines, padding, color } of placed) {
+        context.fillStyle = '#fff';
+        context.fillRect(offset + x, y, w, h);
+        context.strokeStyle = color;
+        context.lineWidth = stroke;
+        context.strokeRect(offset + x, y, w, h);
+        context.fillStyle = '#211e34';
+        lines.forEach((line, index) => context.fillText(line, offset + x + padding, y + padding + nearFont + index * nearLineHeight));
       }
       context.font = fontStyle;
       context.fillStyle = '#211e34';
@@ -428,6 +462,7 @@ export function createViewer({
       const png = await new Promise(resolve => result.toBlob(resolve, 'image/png'));
       if (!png) throw Error('图片过大或浏览器无法生成 PNG。');
       downloadBlob(png, `${title}-完整回稿.png`);
+      showNotice(placement === 'near' ? `已导出回稿。就近标注 ${placed.length} 条，底部意见 ${remaining.length} 条。` : '已导出回稿。');
     } catch (error) {
       showNotice(`标注图导出失败。${error.message}`);
     }

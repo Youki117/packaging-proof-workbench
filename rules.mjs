@@ -3,10 +3,19 @@
 const compact = text => String(text ?? '').normalize('NFKC').replace(/\s+/gu, '');
 
 export function detectProofCategory(lines) {
-  const isPet = lines.some(({ text }) =>
-    /宠物益生菌|宠物营养补充剂|宠物添加剂预混合饲料|补充性宠物食品|宠物饲料卫生规定|全价(?:犬|猫)粮|宠物零食/.test(compact(text)))
-    || ['原料组成', '添加剂组成'].every(label => lines.some(({ text }) => compact(text).startsWith(`【${label}】`)));
-  return isPet ? 'pet' : 'food';
+  const texts = lines.map(({ text }) => compact(text));
+  const identities = texts.flatMap(text => {
+    const field = /^(?:[【\[])?(?:产品(?:名称|类别|类型)|食品类别|品名)[】\]:：]+(.+)$/u.exec(text);
+    return field ? [field[1]] : /^[【\[]|[:：、；。]/u.test(text) ? [] : [text];
+  });
+  const isPet = identities.some(text => /宠物益生菌|宠物营养补充剂|宠物添加剂预混合饲料|补充性宠物食品|全价(?:犬|猫)粮|宠物零食/u.test(text))
+    || texts.some(text => /宠物饲料卫生规定|生产许可证(?:编号|号)?[：:】\]]+.{0,4}饲预/u.test(text))
+    || ['原料组成', '添加剂组成'].every(label => texts.some(text => text.startsWith(`【${label}】`)));
+  const food = identities.some(text => /(?:固体饮料|植物饮料|果汁饮料|压片糖果|酸奶|饼干|糕点|食用植物油)(?:\([^()]{1,20}\))?$/u.test(text))
+    || texts.some(text => /(?:食品生产许可证(?:编号|号)?)[：:】\]]*SC\d{10,}/iu.test(text));
+  const special = identities.some(text => /保健食品|特殊医学用途|运动营养食品|婴幼儿配方/u.test(text));
+  if (special || isPet && food) return 'unknown';
+  return isPet ? 'pet' : food ? 'food' : 'unknown';
 }
 
 export const PET_CLAIM_PATTERNS = [
@@ -34,7 +43,7 @@ export function matchClaimRule(compactText, category) {
         };
       }
     }
-  } else {
+  } else if (category === 'food') {
     for (const [index, pattern] of FOOD_CLAIM_PATTERNS.entries()) {
       const hit = pattern.exec(compactText);
       if (hit) {
@@ -100,7 +109,7 @@ export const PET_PRODUCTION_FIELDS = [
   },
   {
     title: '生产日期',
-    pattern: /^(?:[【\[〖〔{])?生产日期(?:[】\]〗〕}:：(（年月日/]|见|\d)/u,
+    pattern: /生产日期(?:[（(][年月日/年月日.\-]+[）)])?(?:[/、及]保质期(?:至)?)?[】\]〗〕}:：]*(?:[见详参]+.{1,16}(?:面|部|底|顶|身|口|封|码)|\d{4}[-./年]\d{1,2}[-./月]\d{1,2})/u,
     missing: '未从已识别的版面找到生产日期标示。请核对喷印区是否有日期字段、格式或见某处的说明。'
   }
 ];
@@ -112,9 +121,14 @@ export const PET_EXTENDED_FIELDS = [
     missing: '未从已识别文字中定位到净含量标示，请核对主展示面与背标。'
   },
   {
-    title: '保质期与贮存条件',
-    pattern: /(?:^|[【\[〖〔{])(?:保质期|贮存条件|储存条件)[】\]〗〕}:：]/u,
-    missing: '未识别到明确的保质期或贮存条件字段，请核对完整背标。'
+    title: '保质期',
+    pattern: /保质期[】\]〗〕}:：]*(?:\d+\s*(?:年|个?月|天|日)|至\d{4})/u,
+    missing: '缺少可读的保质期数值及单位。'
+  },
+  {
+    title: '贮存条件',
+    pattern: /(?:贮存条件|储存条件|贮藏方法|保存方法)[】\]〗〕}:：]*[^:：】]*(?:避光|阴凉|干燥|密封|冷藏|冷冻|常温|室温|℃)/u,
+    missing: '缺少可读的贮存条件内容。'
   },
   {
     title: '产品标准编号',
@@ -146,8 +160,8 @@ export const FOOD_LABEL_FIELDS = [
   },
   {
     title: '配料表',
-    pattern: /^(?:[【\[〖〔{])?(?:配料(?:表)?|原辅料(?:表)?|原料(?:表)?)[】\]〗〕}:：]?/u,
-    missing: '未定位到配料表标题，请查看完整原稿确认强制标示。'
+    pattern: /^(?:[【\[〖〔{])?(?:配料(?:表)?|原辅料(?:表)?|原料(?:表)?)[】\]〗〕}:：]+[\p{L}\d]{1,}/u,
+    missing: '尚未定位到可读的配料表内容，请核对完整原稿。'
   },
   {
     title: '净含量与规格',
@@ -160,20 +174,17 @@ export const FOOD_LABEL_FIELDS = [
     missing: '未定位到明确的生产企业全称，请核对委托/受委托主体归属。'
   },
   {
-    title: '生产地址与联系方式',
-    pattern: /^(?:[【\[〖〔{])?(?:生产地址|地址|联系方式|联系电话|服务热线|电话)[】\]〗〕}:：]+.{4,}/u,
-    missing: '未定位到生产地址或联系方式字段，请核对背标主体信息。'
+    title: '生产地址',
+    pattern: /^(?:[【\[〖〔{])?(?:生产(?:注册)?地址(?:\(注册地址\))?|地址)[】\]〗〕}:：]+.{2,}(?:省|市|县|区|镇|乡|村|路|街|号|园)/u,
+    missing: '未识别到生产地址内容，请对照原稿确认主体与地址。'
   },
   {
-    title: '生产日期与保质期',
-    pattern: /(?:生产日期|保质期)[】\]〗〕}:：(（年月日/]|保质期至/u,
-    missing: '未定位到生产日期或保质期标示，请核对喷码区指引与格式。'
+    title: '联系方式',
+    pattern: /(?:联系方式|联系电话|服务热线|电话)[】\]〗〕}:：]+[+\d(][\d()\-]{5,}\d/u,
+    missing: '未识别到可读的联系号码，请核对原稿。'
   },
-  {
-    title: '贮存条件',
-    pattern: /(?:贮存条件|储存条件|贮藏方法|保存方法)[】\]〗〕}:：]/u,
-    missing: '未识别到贮存条件字段，请核对背标。'
-  },
+  PET_PRODUCTION_FIELDS[2],
+  ...PET_EXTENDED_FIELDS.filter(field => ['保质期', '贮存条件'].includes(field.title)),
   {
     title: '产品标准代号',
     pattern: /(?:产品标准(?:代号|编号)?|执行标准)[】\]〗〕}:：]?.*(?:GB|QB|SB|DB|NY|Q\/)/iu,
@@ -186,7 +197,7 @@ export const FOOD_LABEL_FIELDS = [
   },
   {
     title: '营养成分表',
-    pattern: /营养成分表|能量.*(?:kJ|千焦)/iu,
-    missing: '未识别到营养成分表，请确认是否适用豁免或核对原稿。'
+    pattern: /能量\s*[:：]?\d+(?:\.\d+)?(?:kJ|千焦)/iu,
+    missing: '未定位到营养成分表的能量行数值与单位。请补表格原图或适用的豁免依据。'
   }
 ];

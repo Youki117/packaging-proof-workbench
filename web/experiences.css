@@ -1,0 +1,26 @@
+.exp-workspace { color: var(--ink, #211e34); max-width: 1180px; margin: 0 auto; }
+.exp-workspace .exp-toolbar, .exp-workspace .exp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.exp-toolbar a { color: var(--accent, #493298); font-weight: 600; padding: 7px 4px; }
+.exp-columns { display: grid; grid-template-columns: minmax(170px, 0.7fr) minmax(0, 2fr); gap: 24px; margin-top: 14px; align-items: start; }
+.exp-cards, .exp-editor { display: grid; gap: 12px; min-width: 0; }
+.exp-cards { align-content: start; }
+.exp-cards button { display: grid; gap: 3px; text-align: left; white-space: normal; overflow-wrap: anywhere; padding: 8px 12px; }
+.exp-cards button[aria-pressed="true"] { background: var(--tint, #f0ecfa); border-color: var(--accent, #493298); }
+.exp-cards p, .exp-details>p { color: var(--muted, #625f73); font-size: .92rem; }
+.exp-editor { padding: 14px 18px; border: 1px solid var(--border, #e5e2eb); background: var(--paper, white); border-radius: 10px; }
+.exp-field { display: grid; gap: 4px; }
+.exp-workspace textarea, .exp-workspace input, .exp-workspace select { width: 100%; min-width: 0; padding: 7px 10px; }
+.exp-workspace textarea { min-height: 54px; }
+.exp-workspace small { color: var(--muted, #625f73); font-weight: 400; }
+.exp-workspace details { padding-top: 7px; border-top: 1px solid var(--border, #e5e2eb); }
+.exp-workspace summary { color: var(--accent, #493298); cursor: pointer; font-weight: 600; padding-block: 4px; }
+.exp-details { display: grid; gap: 10px; padding: 8px 0; }
+.exp-details p { white-space: pre-line; overflow-wrap: anywhere; }
+.exp-details fieldset { border: 1px solid var(--border, #e5e2eb); border-radius: 8px; padding: 8px 12px 12px; margin: 0; min-width: 0; display: grid; gap: 7px; }
+.exp-status { margin: 8px 0; color: var(--accent, #493298); }
+.exp-workspace .exp-error { color: #9e2739; }
+@media (max-width: 700px) {
+  .exp-columns { grid-template-columns: 1fr; gap: 15px; }
+  .exp-cards { max-height: 200px; overflow-y: auto; }
+  .exp-editor { padding: 12px; }
+}

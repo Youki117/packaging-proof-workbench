@@ -40,6 +40,24 @@ test('name discrepancy generalizes beyond anagrams to single-character typos and
   assert.deepEqual(genericPrefix, []);
 });
 
+test('food label handoff uses every OCR-ready page during partial visual preflight', () => {
+  const front = { id: 'front', label: '正面', ocr: 'done',
+    lines: [line('产品名称：低聚果糖固体饮料', .1, .05)],
+    agentRevision: 5, agentRun: { revision: 5, state: 'complete', catalogRows: {} } };
+  const back = { id: 'back', label: '背面', ocr: 'done',
+    lines: [line('配料：白砂糖', .1, .1), line('净含量：50g', .1, .15)] };
+  const groups = foodReviewHandoff([front, back], null, 5);
+  const fields = groups.find(group => group.title === '基础标识（GB 7718）').rows;
+  for (const title of ['配料表', '净含量与规格']) {
+    const field = fields.find(row => row.title === title);
+    assert.equal(field.state, 'checked');
+    assert.equal(field.pageId, 'back');
+  }
+  const unread = groups.find(group => group.title === '未审版面').rows;
+  assert.deepEqual(unread.map(row => row.pageId), ['back']);
+  assert.match(unread[0].reason, /尚未运行预审/);
+});
+
 test('CFU converter and formula parser handle CFU/kg, per-bag claims, and general non-CFU ingredient spreadsheets', () => {
   assert.equal(cfu('50', '亿CFU/kg'), 5e6);
   const cfuRows = formulaCfuRows('Sheet: 配方\nA1=菌种名称\tB1=50亿CFU/kg\nA2=植物乳植杆菌\tB2=50');

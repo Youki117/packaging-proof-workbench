@@ -1,20 +1,23 @@
+import { refineProofLines } from './proof-ocr.mjs';
 import {
   annotationBoxes, conclusion, fullSample, humanMark, inspectLines, issueNumber,
-  refineIngredient, resolveProofCategory, reviewMarkdown, sampleRegions, statuses, upgradeSample
+  resolveProofCategory, reviewMarkdown, sampleRegions, statuses, upgradeSample
 } from './review.mjs';
 import {
   chooseEvidenceChecks, evidenceFinding, evidenceTargets, formulaCoversModelIssue,
-  intersectsBox, mergeRotatedLines, retainedReviewIssues, reviewHandoff, reviewSections
+  intersectsBox, retainedReviewIssues, reviewHandoff, reviewSections
 } from './agent.mjs';
 import {
-  AGENT_REVISION, evaluatePageFormula, rereadDetail, runPatentReviewForProject, runVisionPreflight
+  AGENT_REVISION, evaluatePageFormula, rereadDetail, runPatentReviewForProject, runVisionPreflight, syncProjectReviewCategory
 } from './preflight-engine.mjs';
 import { $, base64ToBytes, downloadBlob, formatShortTime, make } from './web/utils.mjs';
 import {
-  createProjectStorage, deserializeProjectBundle, SAMPLE_PROJECT_ID, serializeProjectBundle
+  createProjectStorage, createReviewFeedback, deserializeProjectBundle, reviewFeedbackState, SAMPLE_PROJECT_ID, serializeProjectBundle
 } from './web/storage.mjs';
+import { createRevision, linkRevisionPages, revisionCropBox, revisionEvidence, revisionGroup } from './web/revisions.mjs';
 import { createViewer, regionRaster } from './web/viewer.mjs';
 
+const workbenchVersion = document.querySelector('.topbar').dataset.version;
 const ocrRevision = 8;
 const createSample = () => ({
   id: SAMPLE_PROJECT_ID,
@@ -44,6 +47,9 @@ let manualPageId;
 let manualBox;
 let redrawingId;
 let nextIssueNumber;
+let conclusionEdit;
+let revisionItemId;
+let revisionPreviewKey;
 let lookupId = 0;
 let catalogIssueId;
 let reviewing = false;
@@ -78,6 +84,9 @@ function confirmedMarks(page = currentPage()) {
 }
 
 const projectStorage = createProjectStorage({
+  onFeedbackBackfillError() {
+    showNotice('旧稿审核反馈补录失败，刷新工作台可重试。');
+  },
   onStatusChange({ available, error, writes, userEdit }) {
     if (!available) {
       $('saved').textContent = '本机保存不可用，请导出意见';
@@ -89,9 +98,13 @@ const projectStorage = createProjectStorage({
   }
 });
 
-function save(userEdit = false) {
-  projectStorage.save(project, userEdit);
+function save(userEdit = false, feedback) {
+  projectStorage.save(project, userEdit, feedback);
   renderProjectCount();
+}
+
+function recordReview(issue, action, options) {
+  save(true, createReviewFeedback(project, issue, action, { ...options, workbenchVersion }));
 }
 
 const viewer = createViewer({
@@ -105,7 +118,14 @@ const viewer = createViewer({
   onSelectIssue: id => selectIssue(id),
   onControlsSync: () => setProofControls(),
   onSelectionComplete(mode, box) {
-    if (mode === 'note' || mode === 'redraw') {
+    if (mode === 'revision') {
+      const item = currentRevisionItem();
+      if (!item || item.targetPageId !== pageId || box[2] <= 0 || box[3] <= 0) return;
+      item.targetBox = box;
+      item.decision = 'pending';
+      save(true);
+      renderRevisionReview();
+    } else if (mode === 'note' || mode === 'redraw') {
       if (box[2] <= 0 || box[3] <= 0) {
         showNotice('请拖框标出需要标注的范围。');
         return;
@@ -116,9 +136,10 @@ const viewer = createViewer({
       } else {
         const issue = project.issues.find(item => item.id === redrawingId);
         if (!issue || issue.pageId !== pageId || issue.status === 'dismissed') return;
+        const before = reviewFeedbackState(issue);
         Object.assign(issue, { box, boxes: [box], humanBox: true });
         renderReview();
-        save(true);
+        recordReview(issue, 'adjust-position', { before });
       }
     } else {
       void scanRegion(box);
@@ -321,8 +342,7 @@ function renderIssueDetails(refreshNote) {
           : '暂无待核对提示，可继续复核原稿或新增标注。';
     return;
   }
-  const source = issue.type === 'manual' ? '人工录入'
-    : humanMark(issue) ? '人工修订'
+  const source = issue.type === 'manual' ? '人工发现'
     : issue.source === 'formula' ? '配方表比对'
     : issue.source === 'ai' ? 'AI 复核'
     : issue.source === 'catalog' ? '本地目录查证'
@@ -330,13 +350,17 @@ function renderIssueDetails(refreshNote) {
     : issue.source === 'patent' ? '专利台账核对'
     : issue.baselineQuote ? '配料区放大复读' : '本机识别';
   $('detail-title').textContent = `${issueNumber(issue)} · ${issue.title}`;
-  $('detail-title').title = source;
-  $('detail-title').setAttribute('aria-description', source);
+  const description = issue.type !== 'manual' && humanMark(issue) ? `人工修订 · 原始来源：${source}` : source;
+  $('detail-title').title = description;
+  $('detail-title').setAttribute('aria-description', description);
   $('detail-status').textContent = statuses[issue.status];
+  const reason = issue.type !== 'manual' ? issue.reason : '';
+  $('issue-source').textContent = description;
+  $('original-reason').textContent = reason ?? '';
+  $('original-reason').hidden = !reason || reason === conclusion(issue);
   $('detail-quote').textContent = issue.quote;
   $('detail-quote').hidden = !issue.quote;
   $('ocr-versions').hidden = !issue.baselineQuote;
-  $('issue-evidence').hidden = !issue.quote && !issue.baselineQuote;
   if (refreshNote) $('ocr-versions').open = false;
   $('ocr-baseline').textContent = issue.baselineQuote ?? '';
   const hasBox = annotationBoxes(issue).length > 0;
@@ -389,6 +413,7 @@ function syncCatalogScope() {
 function renderStatus() {
   renderHandoff();
   if (panel === 'catalog') syncCatalogScope();
+  if (panel === 'revision-review') renderRevisionReview();
   const running = project.pages.filter(page => ['waiting', 'running'].includes(page.ocr)).length;
   const failed = project.pages.filter(page => page.ocr === 'failed').length;
   const processing = $('processing');
@@ -423,16 +448,19 @@ function renderStatus() {
   }
   if (!projectStorage.isAvailable()) $('saved').textContent = '本机保存不可用，请导出意见';
   $('category-select').value = project.category ?? 'auto';
+  $('category-select').disabled = reviewing;
   renderProjectCount();
 }
 
 function setPanel(name) {
+  if (panel === 'revision-review' && name !== panel && viewer.getSelectionMode() === 'revision') viewer.setSelection();
   panel = name;
   for (const button of document.querySelectorAll('[data-panel]')) {
     button.setAttribute('aria-pressed', String(button.dataset.panel === panel));
     $(button.dataset.panel).hidden = button.dataset.panel !== panel;
   }
   if (panel === 'catalog') syncCatalogScope();
+  if (panel === 'revision-review') renderRevisionReview();
 }
 
 function selectPage(id, issueId, mark = false) {
@@ -478,6 +506,12 @@ function checkPageFormula(page, formula) {
   return findings;
 }
 
+function pageRuleFindings(page, category) {
+  const engineKey = page.ocrEngine === 'Windows OCR' ? 'winrt' : 'paddle';
+  return inspectLines(page.lines ?? [], page.id, { category }).map(issue =>
+    ({ ...issue, id: `ocr${ocrRevision}-${engineKey}-${issue.id}` }));
+}
+
 function appendFindings(findings) {
   for (const finding of findings) {
     const originalId = finding.id;
@@ -510,6 +544,9 @@ function appendFindings(findings) {
 }
 
 function openProject(next) {
+  conclusionEdit = undefined;
+  revisionItemId = undefined;
+  revisionPreviewKey = undefined;
   viewer.stopFocus();
   $('canvas').hidden = true;
   viewer.revokeAllUrls();
@@ -526,17 +563,20 @@ function openProject(next) {
       page.ocr = 'waiting';
     }
   }
-  $('case-name').textContent = project.name;
-  setPanel('findings');
+  $('case-name').textContent = project.revision ? `${project.name} · 第 ${project.revision.number} 稿` : project.name;
+  $('revision-tab').hidden = !project.revision;
+  setPanel(project.revision?.items.length ? 'revision-review' : 'findings');
   renderPages();
   const first = project.pages[0]?.id;
   selectPage(first, project.issues.find(issue => issue.pageId === first && matchesFilter(issue))?.id);
   const category = currentCategory();
-  appendFindings(project.pages.filter(page => page.ocr === 'done').flatMap(page =>
-    inspectLines(page.lines ?? [], page.id, { category }).filter(issue => issue.title === '核对两项标示之间的分隔').map(issue => ({
-      ...issue, id: `ocr${ocrRevision}-${page.ocrEngine === 'Windows OCR' ? 'winrt' : 'paddle'}-${issue.id}`
-    }))));
-  if (project.formula) appendFindings(project.pages.flatMap(page => checkPageFormula(page, project.formula)));
+  if (refreshCategoryChecks(category)) {
+    renderViewer();
+  } else {
+    appendFindings(project.pages.filter(page => page.ocr === 'done').flatMap(page =>
+      pageRuleFindings(page, category).filter(issue => issue.title === '核对两项标示之间的分隔')));
+    if (project.formula) appendFindings(project.pages.flatMap(page => checkPageFormula(page, project.formula)));
+  }
   renderReview(true);
   renderStatus();
   save();
@@ -568,47 +608,6 @@ async function recognizeRegion(source, box, { zoom = 2, windows = false, rotate 
   };
 }
 
-async function recoverRotatedIngredients(image, lines) {
-  const rotated = lines.filter(line => line.rotation === 180);
-  if (rotated.some(line => /添加剂组成/.test(line.text))) return;
-  const anchor = rotated.filter(line => /CFU\s*\/\s*g/i.test(line.text)).sort((a, b) => b.box[2] - a.box[2])[0];
-  if (!anchor) return;
-  const [x, y, w, h] = anchor.box;
-  const left = Math.max(0, x - h * 2);
-  const top = Math.max(0, y - h * 4.5);
-  const right = Math.min(1, x + w + h * 2);
-  const bottom = Math.min(1, y + h * 4.5);
-  const bitmap = await createImageBitmap(image);
-  try {
-    const { lines: rescanned } = await recognizeRegion(bitmap, [left, top, right - left, bottom - top], { rotate: true });
-    if (!rescanned.some(line => line.rotation === 180 && /添加剂组成/.test(line.text))) return;
-    const merged = mergeRotatedLines(lines, rescanned);
-    if (inspectLines(merged, 'rotate').some(issue => issue.title === '核对添加剂组成' && issue.lineIndexes.length > 1)) {
-      lines.splice(0, lines.length, ...merged);
-    }
-  } finally {
-    bitmap.close();
-  }
-}
-
-async function refinePage(image, lines, candidates) {
-  if (!candidates.length) return;
-  const bitmap = await createImageBitmap(image);
-  try {
-    for (const { box: [left, top, width, height], lineIndexes } of candidates) {
-      const padding = lines[lineIndexes[0]].box[3] * .35;
-      const x = Math.max(0, left - padding);
-      const y = Math.max(0, top - padding);
-      const region = [x, y, Math.min(1, left + width + padding) - x, Math.min(1, top + height + padding) - y];
-      const { lines: reread } = await recognizeRegion(bitmap, region);
-      const refined = refineIngredient(lineIndexes.map(index => lines[index]), reread);
-      lineIndexes.forEach((index, i) => { lines[index] = refined[i]; });
-    }
-  } finally {
-    bitmap.close();
-  }
-}
-
 async function scanWaiting(target) {
   if (target.pages.some(page => page.ocr === 'running')) return;
   for (const page of target.pages) {
@@ -621,19 +620,11 @@ async function scanWaiting(target) {
       const image = await pageBlob(page);
       const { lines, engine = 'Windows OCR' } = await api('/api/ocr', image);
       if (project !== target) return;
+      const bitmap = await createImageBitmap(image);
       try {
-        await recoverRotatedIngredients(image, lines);
-      } catch (error) {
-        console.warn('倒置配料区复读失败，保留整页识别结果。', error.message);
-      }
-      const category = resolveProofCategory(lines, target.category ?? 'auto');
-      const candidates = inspectLines(lines, page.id, { category }).filter(issue => issue.lineIndexes
-        && lines[issue.lineIndexes[0]].rotation !== 180);
-      try {
-        await refinePage(image, lines, candidates);
-      } catch (error) {
-        console.warn('配料区复读失败，保留整页识别结果。', error.message);
-      }
+        const warnings = await refineProofLines(lines, target.category, (box, opts) => recognizeRegion(bitmap, box, opts));
+        for (const warning of warnings) console.warn(warning);
+      } finally { bitmap.close(); }
       if (project !== target) return;
       const rotated = lines.filter(line => line.rotation === 180);
       if (page.ocrRevision !== ocrRevision && rotated.length) {
@@ -650,16 +641,17 @@ async function scanWaiting(target) {
       delete page.agentTrace;
       delete page.agentRun;
       delete page.evidenceChecks;
-      const engineKey = engine === 'Windows OCR' ? 'winrt' : 'paddle';
-      appendFindings(inspectLines(lines, page.id, { category }).map(finding => ({
-        ...finding, id: `ocr${ocrRevision}-${engineKey}-${finding.id}`
-      })));
-      if (project.formula) appendFindings(checkPageFormula(page, project.formula));
+      const projectCategory = currentCategory();
+      if (!refreshCategoryChecks(projectCategory)) {
+        appendFindings(pageRuleFindings(page, projectCategory));
+        if (project.formula) appendFindings(checkPageFormula(page, project.formula));
+      }
     } catch (error) {
       if (project !== target) return;
       page.ocr = 'failed';
       if (page.id === pageId) showNotice(error.message);
     }
+    linkRevisionPages(target.revision, target.pages);
     renderViewer();
     renderStatus();
     save();
@@ -730,6 +722,7 @@ async function refreshModelBadge() {
 async function aiReview(wholeProof = false) {
   const target = project;
   const category = currentCategory();
+  const isCurrent = () => target === project && target.reviewCategory === category;
   const pet = category === 'pet';
   const pages = (wholeProof ? project.pages : [currentPage()]).filter(page => page?.ocr === 'done' && page.lines?.length);
   const pending = pages.filter(page => page.agentRevision !== AGENT_REVISION || page.aiFailure || page.agentRun?.state === 'paused');
@@ -742,7 +735,7 @@ async function aiReview(wholeProof = false) {
   let activePage = queue[0];
   try {
     const config = await fetchAiConfig();
-    if (target !== project) return;
+    if (!isCurrent()) return;
     if (!config.vision && queue.some(page => page.agentRun?.state === 'paused')) {
       showNotice(config.error || '恢复多模态模型连接后即可继续已保存的预审。');
       return;
@@ -777,6 +770,7 @@ async function aiReview(wholeProof = false) {
       if (config.vision) {
         const bitmap = await createImageBitmap(await pageBlob(page));
         try {
+          if (!isCurrent()) return;
           const cropPhoto = (box, rotate = false, zoom = 1) => {
             const view = regionRaster(bitmap, box, { zoom, rotate, limit: 1500 });
             const image = view?.raster.toDataURL('image/jpeg', .86);
@@ -795,7 +789,7 @@ async function aiReview(wholeProof = false) {
             },
             onProgress: showNotice,
             onCheckpoint: () => save(true),
-            isCurrent: () => target === project
+            isCurrent
           });
           ({ findings, catalogIssues, clearedCatalog, readings, trace, verified, clearedCopy } = visual);
           failures.push(...visual.failures);
@@ -816,14 +810,14 @@ async function aiReview(wholeProof = false) {
       } else {
         failures.push(config.error || '语义复核尚未配置。');
       }
-      if (target !== project) return;
+      if (!isCurrent()) return;
 
       try {
         if (checks.length) {
           const bitmap = await createImageBitmap(await pageBlob(page));
           try {
             for (const check of checks) {
-              if (target !== project) return;
+              if (!isCurrent()) return;
               showNotice(`正在复读「${page.label}」的原图小字 ${readings.length + 1}/${checks.length}…`);
               readings.push(await rereadDetail({
                 lines: page.lines,
@@ -838,7 +832,7 @@ async function aiReview(wholeProof = false) {
       } catch (error) {
         failures.push(`局部复读未完成。${error.message}`);
       }
-      if (target !== project) return;
+      if (!isCurrent()) return;
 
       if (readings.some(reading => reading.readings.some(item => item.error && !item.optional))) {
         failures.push('部分局部复读失败。');
@@ -885,6 +879,7 @@ async function aiReview(wholeProof = false) {
         if (!response.ok) throw Error('本地专利台账无法读取。');
         return response.json();
       }).catch(() => undefined);
+      if (!isCurrent()) return;
       const { patentReview, kept, findings } = runPatentReviewForProject({
         pages: target.pages,
         issues: target.issues,
@@ -901,7 +896,7 @@ async function aiReview(wholeProof = false) {
     const summary = `${config.vision ? 'Agent 预审' : '文字预审'}已处理 ${done}/${wholeProof ? target.pages.length : queue.length} 页，原图复读 ${rereadCount} 处，新增 ${added} 条疑点。`;
     showNotice([summary, ...errors].join(' '));
   } catch (error) {
-    if (target === project) {
+    if (isCurrent()) {
       if (activePage) activePage.aiFailure = error.message;
       showNotice(error.message);
     }
@@ -913,14 +908,137 @@ async function aiReview(wholeProof = false) {
   }
 }
 
-async function importFiles(files) {
+function cropRevisionImage(bitmap, box) {
+  return regionRaster(bitmap, revisionCropBox(box), { limit: 720 })?.raster.toDataURL('image/jpeg', .86);
+}
+
+async function revisionImage(page, box) {
+  const bitmap = await createImageBitmap(await pageBlob(page));
+  try {
+    return cropRevisionImage(bitmap, box);
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function captureRevisionImages(previous, revision) {
+  for (const page of previous.pages) {
+    const items = revision.items.filter(item => item.originPageId === page.id && item.box
+      && item.originVersion === (previous.revision?.number ?? 1));
+    if (!items.length) continue;
+    const bitmap = await pageBlob(page).then(file => createImageBitmap(file)).catch(() => undefined);
+    if (!bitmap) continue;
+    try {
+      for (const item of items) item.crop = cropRevisionImage(bitmap, item.box);
+    } finally {
+      bitmap.close();
+    }
+  }
+}
+
+function currentRevisionItem() {
+  return project.revision?.items.find(item => item.id === revisionItemId);
+}
+
+function revisionVersions(item) {
+  return projectStorage.list().filter(other => revisionGroup(other) === revisionGroup(item));
+}
+
+function showRevisionImage(element, src, alt) {
+  element.hidden = !src;
+  if (!src) return element.replaceChildren();
+  if (element.firstElementChild?.getAttribute('src') === src) return;
+  const image = make('img');
+  image.alt = alt;
+  image.src = src;
+  element.replaceChildren(image);
+}
+
+function renderRevisionReview() {
+  const { revision } = project;
+  if (!revision) return;
+  const previous = projectStorage.list().find(candidate => (candidate.revisionKey ?? candidate.id) === revision.previousId);
+  $('revision-heading').textContent = `第 ${revision.number} 稿复核`;
+  $('open-previous-version').hidden = !previous;
+  $('open-previous-version').onclick = () => { if (previous) openProject(previous); };
+  const openItems = revision.items.filter(item => item.decision !== 'verified');
+  $('revision-summary').textContent = revision.items.length
+    ? `已核实 ${revision.items.length - openItems.length}/${revision.items.length} 条 · ${openItems.filter(item => item.decision === 'followup').length} 条需继续修改`
+    : '上一稿没有需要带入的审核意见。';
+  const item = currentRevisionItem() ?? openItems[0] ?? revision.items[0];
+  $('revision-detail').hidden = !item;
+  if (!item) return;
+  revisionItemId = item.id;
+  $('revision-item').replaceChildren(...revision.items.map(entry => {
+    const option = make('option', `第 ${entry.originVersion} 稿 #${entry.number} · ${entry.title}`);
+    option.value = entry.id;
+    return option;
+  }));
+  $('revision-item').value = item.id;
+  $('revision-advice').textContent = item.advice || item.title;
+  $('revision-source').textContent = `第 ${item.originVersion} 稿 · ${item.pageLabel}`;
+  $('revision-quote').textContent = item.quote || item.beforeText;
+  $('revision-quote').hidden = !$('revision-quote').textContent;
+  const target = project.pages.find(page => page.id === item.targetPageId);
+  const noPage = make('option', '选择对应版面');
+  noPage.value = '';
+  $('revision-page').replaceChildren(noPage, ...project.pages.map((page, index) => {
+    const option = make('option', `${index + 1}. ${page.label}`);
+    option.value = page.id;
+    return option;
+  }));
+  $('revision-page').value = target?.id ?? '';
+  const evidence = revisionEvidence(item, target);
+  const messages = {
+    'select-page': '请选择本稿的对应版面。',
+    'old-text': '对应区域仍识别到旧文，请对照原图。',
+    'old-text-on-page': '本页识别到一处旧文，请确认是否为同一位置。',
+    'changed-text': '对应区域识别文字有变化，请确认是否符合修改意见。',
+    manual: '请对照两版原图。位置有偏差时，可以在本稿重新框选。'
+  };
+  $('revision-evidence').textContent = target && ['waiting', 'running'].includes(target.ocr)
+    ? '正在识别本稿版面，可以先看原图。' : messages[evidence.state];
+  $('revision-new-text').hidden = !evidence.text;
+  $('revision-new-text').textContent = evidence.text;
+  $('revision-locate').disabled = !target;
+  $('revision-position').disabled = !target;
+  $('revision-accept').disabled = !target || item.decision === 'verified';
+  $('revision-followup').disabled = !target || item.decision === 'followup';
+  $('revision-undo').hidden = item.decision === 'pending';
+  $('revision-decision').textContent = { pending: '待核对', verified: '已核实', followup: '需继续修改' }[item.decision];
+  $('revision-before-empty').hidden = !!item.crop;
+  showRevisionImage($('revision-before'), item.crop, '原意见所在版本的局部图像');
+  const key = JSON.stringify([project.id, item.id, target?.id, evidence.box]);
+  if (revisionPreviewKey === key) return;
+  revisionPreviewKey = key;
+  showRevisionImage($('revision-after'), undefined);
+  $('revision-after-empty').hidden = false;
+  $('revision-after-empty').textContent = target && evidence.box ? '正在打开本稿局部…' : '选择版面并定位后显示。';
+  if (!target || !evidence.box) return;
+  void revisionImage(target, evidence.box).catch(() => undefined).then(src => {
+    if (revisionPreviewKey !== key) return;
+    showRevisionImage($('revision-after'), src, '本稿对应区域候选图像');
+    $('revision-after-empty').hidden = !!src;
+    $('revision-after-empty').textContent = '无法预览局部，请定位到本稿。';
+  });
+}
+
+function setRevisionDecision(decision) {
+  const item = currentRevisionItem();
+  if (!item?.targetPageId || item.decision === decision) return;
+  item.decision = decision;
+  save(true);
+  renderRevisionReview();
+}
+
+async function importFiles(files, previous) {
   if (!files.length || pendingImport) return;
   if (files.length > 8 || files.some(file => file.size < 1 || file.size > 30 * 1024 * 1024)) {
     showNotice('请选最多 8 份文件，单份大小为 1 字节至 30 MB。');
     return;
   }
   pendingImport = true;
-  showNotice('正在导入新稿件…');
+  showNotice(previous ? '正在导入修订稿…' : '正在导入新稿件…');
   renderStatus();
   renderReview();
   try {
@@ -945,8 +1063,16 @@ async function importFiles(files) {
       }
       if (next.pages.length > 16) throw Error('一次可导入最多 16 个版面。');
     }
+    if (previous) {
+      const number = Math.max(...revisionVersions(previous).map(item => item.revision?.number ?? 1)) + 1;
+      next.name = previous.name;
+      next.category = previous.category;
+      next.revision = createRevision(previous, next.pages, number);
+      await captureRevisionImages(previous, next.revision);
+    }
     openProject(next);
-    showNotice(`已创建新稿件「${next.name}」，历史稿件可在顶部「稿件」管理中随时切回。`);
+    showNotice(previous ? `已导入第 ${next.revision.number} 稿，带入 ${next.revision.items.length} 条待复核意见。`
+      : `已创建新稿件「${next.name}」，历史稿件可在顶部「稿件」管理中随时切回。`);
   } catch (error) {
     showNotice(`导入失败：${error.message}`);
   } finally {
@@ -959,13 +1085,16 @@ async function importFiles(files) {
 
 function renderProjectsDialog() {
   const list = projectStorage.list();
+  $('import-revision').disabled = project.sample || revisionVersions(project).some(item =>
+    (item.revision?.number ?? 1) > (project.revision?.number ?? 1));
   $('projects-list').replaceChildren(...list.map(item => {
     const card = make('div', undefined, `project-card${item.id === project.id ? ' is-current' : ''}`);
     const meta = make('div', undefined, 'project-meta');
     const kept = (item.issues ?? []).filter(i => ['accepted', 'followup'].includes(i.status)).length;
     const catLabel = item.category === 'food' ? '普通食品' : item.category === 'pet' ? '宠物饲料' : '自动品类';
     meta.append(
-      make('strong', `${item.name}${item.sample ? '（内置样稿）' : ''}`),
+      make('strong', `${item.name}${item.sample ? '（内置样稿）'
+        : revisionVersions(item).length > 1 || item.revision ? ` · 第 ${item.revision?.number ?? 1} 稿` : ''}`),
       make('small', `${item.pages?.length ?? 0} 个版面 · ${kept} 条意见 · ${catLabel}${item.updatedAt ? ` · ${formatShortTime(item.updatedAt)}` : ''}`)
     );
     const actions = make('div', undefined, 'project-card-actions');
@@ -984,14 +1113,15 @@ function renderProjectsDialog() {
         const renamed = prompt('输入新的稿件名称：', item.name)?.trim();
         if (!renamed || renamed === item.name) return;
         item.name = renamed.slice(0, 120);
-        if (item.id === project.id) $('case-name').textContent = item.name;
+        if (item.id === project.id) $('case-name').textContent = item.revision
+          ? `${item.name} · 第 ${item.revision.number} 稿` : item.name;
         projectStorage.save(item, true);
         renderProjectsDialog();
       };
       const delBtn = make('button', '删除');
       delBtn.type = 'button';
       delBtn.onclick = async () => {
-        if (!confirm(`确认删除稿件「${item.name}」及其所有未导出记录？`)) return;
+        if (!confirm(`确认删除稿件「${item.name}」及其原稿和批注？已积累的审核反馈会保留在本机日志中。`)) return;
         await projectStorage.remove(item.id);
         if (item.id === project.id) {
           const remaining = projectStorage.list();
@@ -1015,6 +1145,19 @@ async function exportBundle() {
     showNotice('已导出工程备份文件。');
   } catch (error) {
     showNotice(`工程导出失败：${error.message}`);
+  }
+}
+
+async function exportReviewFeedback() {
+  $('projects-dialog').close();
+  try {
+    const entries = await projectStorage.listReviewFeedback();
+    if (!entries.length) return showNotice('还没有审核反馈记录。');
+    const feedback = { schema: 'packaging-review-feedback.v1', exportedAt: new Date().toISOString(), entries };
+    downloadBlob(new Blob([JSON.stringify(feedback, null, 2)], { type: 'application/json;charset=utf-8' }), '包装审查反馈.json');
+    showNotice(`已导出 ${entries.length} 条审核反馈。`);
+  } catch (error) {
+    showNotice(`审核反馈导出失败：${error.message}`);
   }
 }
 
@@ -1108,6 +1251,8 @@ function setDecision(status) {
   if (!issue) return;
   if (status === 'accepted' && !annotationBoxes(issue).length) return;
   if (issue.status === status) return;
+  conclusionEdit = undefined;
+  const before = reviewFeedbackState(issue);
   const active = document.activeElement;
   const note = $('note');
   const keepKeyboardFocus = active === note || active.matches('.decision-buttons button:focus-visible');
@@ -1121,7 +1266,7 @@ function setDecision(status) {
     else selectPage(pageId);
   }
   renderReview();
-  save(true);
+  recordReview(issue, 'change-decision', { before });
   if (keepKeyboardFocus) (currentIssue() ? note : $('filter')).focus();
 }
 
@@ -1160,22 +1305,14 @@ async function scanRegion(box) {
   }
 }
 
-function reInspectByCategory() {
-  const category = currentCategory();
-  // Drop untouched automatic local findings and regenerate under the chosen category.
-  project.issues = project.issues.filter(issue =>
-    issue.source || issue.type === 'manual' || issue.status !== 'pending' || humanMark(issue) || Object.hasOwn(issue, 'conclusion'));
-  for (const page of project.pages) {
-    if (page.ocr !== 'done' || !page.lines?.length) continue;
-    const engineKey = page.ocrEngine === 'Windows OCR' ? 'winrt' : 'paddle';
-    appendFindings(inspectLines(page.lines, page.id, { category }).map(finding => ({
-      ...finding, id: `ocr${ocrRevision}-${engineKey}-${finding.id}`
-    })));
-  }
+function refreshCategoryChecks(category) {
+  if (!syncProjectReviewCategory(project, category)) return false;
+  if (!currentIssue()) selectedId = undefined;
+  const scanned = project.pages.filter(page => page.ocr === 'done' && page.lines?.length);
+  appendFindings(scanned.flatMap(page => pageRuleFindings(page, category)));
+  appendFindings(scanned.flatMap(page => checkPageFormula(page, project.formula)));
   syncCatalogScope();
-  renderReview(true);
-  renderStatus();
-  save(true);
+  return true;
 }
 
 // Event bindings
@@ -1194,7 +1331,17 @@ $('new-project-import').onclick = () => {
   $('projects-dialog').close();
   $('files').click();
 };
+$('import-revision').onclick = () => {
+  $('projects-dialog').close();
+  $('revision-files').click();
+};
+$('revision-files').onchange = event => {
+  const files = [...event.target.files];
+  event.target.value = '';
+  void importFiles(files, project);
+};
 $('export-bundle').onclick = () => { void exportBundle(); };
+$('export-review-feedback').onclick = () => { void exportReviewFeedback(); };
 $('import-bundle').onclick = () => $('bundle-file').click();
 $('bundle-file').onchange = event => {
   const [file] = event.target.files;
@@ -1203,7 +1350,11 @@ $('bundle-file').onchange = event => {
 };
 $('category-select').onchange = event => {
   project.category = event.target.value;
-  reInspectByCategory();
+  refreshCategoryChecks(currentCategory());
+  renderViewer();
+  renderReview(true);
+  renderStatus();
+  save(true);
 };
 $('formula-file').onchange = event => {
   const [file] = event.target.files;
@@ -1235,6 +1386,35 @@ $('pages').onclick = event => {
     viewer.fitProof(true);
   }
 };
+$('revision-item').onchange = event => {
+  viewer.setSelection();
+  revisionItemId = event.target.value;
+  renderRevisionReview();
+};
+$('revision-page').onchange = event => {
+  const item = currentRevisionItem();
+  viewer.setSelection();
+  item.targetPageId = event.target.value || null;
+  item.targetBox = null;
+  item.decision = 'pending';
+  save(true);
+  renderRevisionReview();
+};
+$('revision-locate').onclick = () => {
+  const item = currentRevisionItem();
+  const target = project.pages.find(page => page.id === item.targetPageId);
+  if (target) viewer.focusHandoffBox(target.id, revisionEvidence(item, target).box, id => selectPage(id));
+};
+$('revision-position').onclick = () => {
+  const item = currentRevisionItem();
+  if (!item?.targetPageId) return;
+  if (item.targetPageId !== pageId) selectPage(item.targetPageId);
+  viewer.setView('marked');
+  viewer.setSelection(viewer.getSelectionMode() === 'revision' ? '' : 'revision');
+};
+$('revision-accept').onclick = () => setRevisionDecision('verified');
+$('revision-followup').onclick = () => setRevisionDecision('followup');
+$('revision-undo').onclick = () => setRevisionDecision('pending');
 $('region-links').onclick = event => {
   const region = sampleRegions.find(item => item.id === event.target.dataset.region);
   if (region) viewer.focusRegionBox(region.box);
@@ -1285,13 +1465,18 @@ $('catalog-section').onchange = clearCatalogResults;
 $('catalog-form').onsubmit = event => { event.preventDefault(); void lookup(); };
 
 const note = $('note');
+note.onblur = () => { conclusionEdit = undefined; };
 note.oninput = () => {
   const issue = currentIssue();
   if (!issue || note.value === conclusion(issue)) return;
+  if (conclusionEdit?.issue !== issue) {
+    conclusionEdit = { issue, before: reviewFeedbackState(issue), id: crypto.randomUUID(), startedAt: new Date().toISOString() };
+  }
   const wasHuman = humanMark(issue);
   issue.conclusion = note.value;
+  $('original-reason').hidden = !issue.reason || issue.reason === note.value;
   if (issue.status === 'accepted' || issue.status === 'followup' || wasHuman !== humanMark(issue)) renderReview();
-  save(true);
+  recordReview(issue, 'edit-conclusion', conclusionEdit);
 };
 note.onkeydown = event => {
   if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing || event.repeat) return;
@@ -1345,17 +1530,33 @@ $('note-form').onsubmit = event => {
   $('filter').value = 'all';
   selectIssue(issue.id);
   renderReview(true);
-  save(true);
+  recordReview(issue, 'add-manual');
 };
 $('export').onclick = () => {
   const markdown = reviewMarkdown(project.name, project.pages, project.issues);
   downloadBlob(new Blob(['\ufeff', markdown], { type: 'text/markdown;charset=utf-8' }), `${project.name}-包装修改清单.md`);
 };
 $('export-image').onclick = () => {
-  void viewer.exportImage(project, currentPage(), confirmedMarks());
+  void viewer.exportImage(project, currentPage(), confirmedMarks(), $('export-placement').value);
 };
 
 // Bootstrap
 const initial = await projectStorage.init(createSample);
-openProject(initial);
+const params = new URLSearchParams(location.search);
+const linkedJob = params.get('job');
+let opening = initial;
+if (linkedJob) {
+  try {
+    const key = 'job-' + linkedJob + '-' + (params.get('attempt') || '1') + '-' + (params.get('decisions') || '0');
+    opening = projectStorage.getCached(key);
+    if (!opening) {
+      const response = await fetch('/api/jobs/' + encodeURIComponent(linkedJob) + '/bundle');
+      if (!response.ok) throw Error('后台工程尚不可读。');
+      opening = deserializeProjectBundle(await response.text());
+      opening.id = key;
+    }
+    $('agent-home').href = '/#job/' + encodeURIComponent(linkedJob);
+  } catch (error) { opening = initial; showNotice(error.message); }
+}
+openProject(opening);
 void refreshModelBadge();

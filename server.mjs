@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { access, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { rawCatalog, additiveCatalog } from './food-catalog.mjs';
 import { catalogQuery, ingredientNames } from './review.mjs';
@@ -13,6 +13,8 @@ import { readFormula } from './read-formula.mjs';
 import { lookupPetCatalog } from './pet-catalog.mjs';
 import { formulaCfuRows, formulaImageCfuRows, formulaIngredientRows } from './formula.mjs';
 import { OcrWorker } from './ocr-worker.mjs';
+import { createJobService } from './job-service.mjs';
+import { createExperienceService } from './experience-service.mjs';
 
 const exec = promisify(execFile);
 const defaultRoot = fileURLToPath(new URL('./', import.meta.url));
@@ -23,7 +25,16 @@ const configuredPdfPages = Number(process.env.PACKAGING_MAX_PDF_PAGES ?? 8);
 const maxPdfPages = Number.isInteger(configuredPdfPages) && configuredPdfPages >= 1 && configuredPdfPages <= 32 ? configuredPdfPages : 8;
 
 const staticRoutes = new Map([
-  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/', ['agent-home.html', 'text/html; charset=utf-8']],
+  ['/proof', ['index.html', 'text/html; charset=utf-8']],
+  ['/index.html', ['index.html', 'text/html; charset=utf-8']],
+  ['/web/tasks.mjs', ['web/tasks.mjs', 'text/javascript; charset=utf-8']],
+  ['/experience-rules.mjs', ['experience-rules.mjs', 'text/javascript; charset=utf-8']],
+  ['/proof-ocr.mjs', ['proof-ocr.mjs', 'text/javascript; charset=utf-8']],
+  ['/web/task-report.mjs', ['web/task-report.mjs', 'text/javascript; charset=utf-8']],
+  ['/web/tasks.css', ['web/tasks.css', 'text/css; charset=utf-8']],
+  ['/web/experiences.mjs', ['web/experiences.mjs', 'text/javascript; charset=utf-8']],
+  ['/web/experiences.css', ['web/experiences.css', 'text/css; charset=utf-8']],
   ['/app.mjs', ['app.mjs', 'text/javascript; charset=utf-8']],
   ['/review.mjs', ['review.mjs', 'text/javascript; charset=utf-8']],
   ['/rules.mjs', ['rules.mjs', 'text/javascript; charset=utf-8']],
@@ -33,6 +44,8 @@ const staticRoutes = new Map([
   ['/web/utils.mjs', ['web/utils.mjs', 'text/javascript; charset=utf-8']],
   ['/web/storage.mjs', ['web/storage.mjs', 'text/javascript; charset=utf-8']],
   ['/web/viewer.mjs', ['web/viewer.mjs', 'text/javascript; charset=utf-8']],
+  ['/web/revisions.mjs', ['web/revisions.mjs', 'text/javascript; charset=utf-8']],
+  ['/web/markup-layout.mjs', ['web/markup-layout.mjs', 'text/javascript; charset=utf-8']],
   ['/sample/original.jpg', ['sample.jpg', 'image/jpeg']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']]
 ]);
@@ -105,7 +118,15 @@ export async function loadModelConfig(root = defaultRoot) {
     if (error.code !== 'ENOENT') throw error;
     return false;
   });
-  return configuredModel(configPath || (hasDefault ? defaultPath : null));
+  const sharedPath = resolve(root, '../../模型配置.json');
+  const useShared = !configPath && !hasDefault && await access(sharedPath).then(() => true, () => false);
+  const config = await configuredModel(configPath || (hasDefault ? defaultPath : useShared ? sharedPath : null));
+  if (config && (process.env.PACKAGING_LOCAL_VISION === '1' || (useShared && config.isLocal && config.msLlm))) {
+    if (!config.isLocal || !config.msLlm) throw Error('本机视觉模式需要内网 MS_LLM。');
+    const { visionEndpoint, ...text } = config;
+    return { ...text, vision: true, visionEndpoint: { ...text, vision: true } };
+  }
+  return config;
 }
 
 function validatePatentRegister(raw) {
@@ -121,18 +142,21 @@ function validatePatentRegister(raw) {
 
 export function createWorkbenchServer({
   root = defaultRoot,
-  port = 8774,
+  port = 8781,
   modelConfig: initialModelConfig,
   modelError: initialModelError,
   ocrWorker: customOcrWorker,
   rapidPython = process.env.PACKAGING_OCR_PYTHON ||
     (process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'PackagingProofWorkbench', 'ocr', 'Scripts', 'python.exe')),
-  patentRegisterPath = join(root, 'patent-register.local.json'),
+  dataDir = process.env.PACKAGING_DATA_DIR || join(process.env.LOCALAPPDATA || homedir(), 'PackagingProofWorkbench', 'agent-workbench'),
+  patentRegisterPath = process.env.PACKAGING_PATENT_REGISTER || join(root, 'patent-register.local.json'),
   recognizeOverride
 } = {}) {
   let modelConfig = initialModelConfig;
   let modelError = initialModelError;
   let worker = customOcrWorker ?? null;
+  let jobs;
+  let experiences;
   let winOcrActive = 0;
   const winOcrQueue = [];
 
@@ -239,6 +263,11 @@ export function createWorkbenchServer({
       if (!request.complete) controller.abort();
     });
     try {
+      if (url.pathname.startsWith('/api/') && request.method !== 'GET'
+        && (request.headers.origin !== `http://${host}` || request.headers['x-review-client'] !== 'workbench')) {
+        return json(response, 403, { error: '请从当前工作台提交。' });
+      }
+      if (await jobs.handle(request, response, url) || await experiences.handle(request, response, url)) return;
       if (request.method === 'GET' && url.pathname === '/patent-register.json') {
         const register = await readFile(patentRegisterPath, 'utf8').then(validatePatentRegister, error => {
           if (error.code === 'ENOENT') return { version: '未配置', patents: [] };
@@ -268,9 +297,6 @@ export function createWorkbenchServer({
         });
       }
       if (request.method === 'POST' && ['/api/ocr', '/api/pdf', '/api/catalog', '/api/ai', '/api/formula'].includes(url.pathname)) {
-        if (request.headers.origin !== `http://${host}` || request.headers['x-review-client'] !== 'workbench') {
-          return json(response, 403, { error: '请从当前工作台提交。' });
-        }
         const catalog = url.pathname === '/api/catalog';
         const ai = url.pathname === '/api/ai';
         const mode = ai && url.searchParams.get('mode');
@@ -332,7 +358,16 @@ export function createWorkbenchServer({
     }
   });
 
+  server.on('listening', () => {
+    experiences = createExperienceService({ dataDir: join(dataDir, 'experience') });
+    jobs = createJobService({
+      dataDir: join(dataDir, 'jobs'), origin: () => `http://127.0.0.1:${server.address().port}`,
+      getExperiences: () => experiences.listPublished()
+    });
+  });
   server.on('close', () => {
+    jobs?.close();
+    experiences?.close();
     if (worker && !customOcrWorker) worker.close();
   });
 
@@ -349,9 +384,14 @@ if (isMain) {
     modelError = error.message;
   }
   const ports = process.argv.slice(2);
-  const port = Number(ports[0] ?? 8774);
+  const port = Number(ports[0] ?? 8781);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('端口无效。');
-  const server = createWorkbenchServer({ root: defaultRoot, port, modelConfig, modelError });
+  const ownRegister = join(defaultRoot, 'patent-register.local.json');
+  const siblingRegister = resolve(defaultRoot, '../packaging-proof-workbench/patent-register.json');
+  const registerPresent = path => access(path).then(() => true, () => false);
+  const patentRegisterPath = process.env.PACKAGING_PATENT_REGISTER || (await registerPresent(ownRegister) ? ownRegister
+    : await registerPresent(siblingRegister) ? siblingRegister : ownRegister);
+  const server = createWorkbenchServer({ root: defaultRoot, port, modelConfig, modelError, patentRegisterPath });
   const shutdown = () => server.close(() => process.exit(0));
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

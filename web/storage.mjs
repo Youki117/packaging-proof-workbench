@@ -1,7 +1,11 @@
+import { annotationBoxes, conclusion } from '../review.mjs';
+import { restoreRevision } from './revisions.mjs';
 import { blobToDataUrl, dataUrlToBlob } from './utils.mjs';
 
 const DB_NAME = 'packaging-workbench';
 const DB_VERSION = 2;
+const feedbackKeyPrefix = 'review-feedback/';
+const feedbackBackfillKey = 'reviewFeedbackBackfilled';
 export const SAMPLE_PROJECT_ID = 'sample-default';
 
 function openDb() {
@@ -26,15 +30,89 @@ function txGet(db, store, key) {
   });
 }
 
-function txGetAll(db, store) {
+function txGetAll(db, store, range) {
   return new Promise((resolve, reject) => {
-    const request = db.transaction(store).objectStore(store).getAll();
+    const request = db.transaction(store).objectStore(store).getAll(range);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
 }
 
-export function createProjectStorage({ onStatusChange = () => {} } = {}) {
+export function reviewFeedbackState(issue) {
+  return {
+    status: issue.status ?? null,
+    conclusion: conclusion(issue),
+    boxes: annotationBoxes(issue).map(box => [...box]),
+    humanBox: Boolean(issue.humanBox || issue.type === 'manual')
+  };
+}
+
+export function createReviewFeedback(project, issue, action, {
+  before = null, id = crypto.randomUUID(), startedAt, workbenchVersion = null
+} = {}) {
+  const page = project.pages?.find(item => item.id === issue.pageId);
+  const recordedAt = new Date().toISOString();
+  return {
+    id,
+    action,
+    recordedAt,
+    occurredAt: action === 'legacy-snapshot' ? null : startedAt ?? recordedAt,
+    workbenchVersion,
+    project: {
+      id: project.id,
+      name: project.name,
+      category: project.reviewCategory ?? project.category ?? 'auto',
+      sample: Boolean(project.sample)
+    },
+    page: {
+      id: issue.pageId ?? null,
+      label: page?.label ?? null,
+      ocrEngine: page?.ocrEngine ?? null,
+      ocrRevision: page?.ocrRevision ?? null,
+      agentRevision: page?.agentRevision ?? null
+    },
+    issue: {
+      id: issue.id,
+      number: issue.number ?? null,
+      type: issue.type ?? null,
+      title: issue.title ?? null,
+      quote: issue.quote ?? null,
+      baselineQuote: issue.baselineQuote ?? null
+    },
+    originalSuggestion: issue.type === 'manual' ? null : {
+      source: issue.source ?? 'ocr-rule',
+      reason: issue.reason ?? null
+    },
+    before,
+    after: reviewFeedbackState(issue)
+  };
+}
+
+export function savedReviewFeedback(project) {
+  return (project.issues ?? [])
+    .filter(issue => issue?.id && (issue.type === 'manual' || issue.humanBox || issue.note
+      || Object.hasOwn(issue, 'conclusion') || ['accepted', 'dismissed', 'followup'].includes(issue.status)))
+    .map(issue => createReviewFeedback(project, issue, 'legacy-snapshot'));
+}
+
+function backfillReviewFeedback(db, projects) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('meta', 'readwrite');
+    const store = tx.objectStore('meta');
+    const backfilled = store.get(feedbackBackfillKey);
+    backfilled.onsuccess = () => {
+      if (backfilled.result) return;
+      for (const project of projects) {
+        for (const entry of savedReviewFeedback(project)) store.put(entry, feedbackKeyPrefix + entry.id);
+      }
+      store.put(true, feedbackBackfillKey);
+    };
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+export function createProjectStorage({ onStatusChange = () => {}, onFeedbackBackfillError = () => {} } = {}) {
   let db = null;
   let errorFlag = false;
   let writes = 0;
@@ -76,6 +154,7 @@ export function createProjectStorage({ onStatusChange = () => {} } = {}) {
       if (!cache.has(SAMPLE_PROJECT_ID)) {
         cache.set(SAMPLE_PROJECT_ID, { ...createSample(), id: SAMPLE_PROJECT_ID, updatedAt: 0 });
       }
+      await backfillReviewFeedback(db, projects).catch(onFeedbackBackfillError);
       const activeId = await txGet(db, 'meta', 'activeProjectId');
       return cache.get(activeId) ?? cache.get(SAMPLE_PROJECT_ID);
     } catch {
@@ -97,7 +176,7 @@ export function createProjectStorage({ onStatusChange = () => {} } = {}) {
     return cache.get(id);
   }
 
-  function save(project, userEdit = false) {
+  function save(project, userEdit = false, feedback) {
     if (!project) return;
     if (!project.id) project.id = project.sample ? SAMPLE_PROJECT_ID : crypto.randomUUID();
     project.updatedAt = Date.now();
@@ -111,7 +190,16 @@ export function createProjectStorage({ onStatusChange = () => {} } = {}) {
     if (userEdit) decisionWrites += 1;
     if (userEdit) onStatusChange({ available: true, error: false, writes, decisionWrites, userEdit: true });
     tx.objectStore('projects').put(project);
-    tx.objectStore('meta').put(project.id, 'activeProjectId');
+    const meta = tx.objectStore('meta');
+    meta.put(project.id, 'activeProjectId');
+    if (feedback) {
+      const key = feedbackKeyPrefix + feedback.id;
+      if (feedback.action === 'edit-conclusion' && feedback.before.conclusion === feedback.after.conclusion) {
+        meta.delete(key);
+      } else {
+        meta.put(feedback, key);
+      }
+    }
     const finish = failed => {
       writes -= 1;
       if (userEdit) decisionWrites -= 1;
@@ -136,12 +224,20 @@ export function createProjectStorage({ onStatusChange = () => {} } = {}) {
     return true;
   }
 
+  async function listReviewFeedback() {
+    if (!db) throw Error('本机浏览器存储不可用。');
+    const range = IDBKeyRange.bound(feedbackKeyPrefix, feedbackKeyPrefix + '\uffff');
+    const entries = await txGetAll(db, 'meta', range);
+    return entries.sort((a, b) => a.recordedAt.localeCompare(b.recordedAt));
+  }
+
   return {
     init,
     list,
     getCached,
     save,
     remove,
+    listReviewFeedback,
     hasPendingDecisions: () => decisionWrites > 0,
     isAvailable: () => Boolean(db) && !errorFlag
   };
@@ -163,6 +259,9 @@ export async function serializeProjectBundle(project) {
     project: {
       name: project.name,
       category: project.category ?? 'auto',
+      reviewCategory: project.reviewCategory,
+      revisionKey: project.revisionKey ?? project.id,
+      revision: project.revision,
       formula: project.formula ?? null,
       patentReview: project.patentReview ?? null,
       issues: project.issues ?? [],
@@ -199,6 +298,9 @@ export function deserializeProjectBundle(rawText) {
     sample: false,
     name: String(source.name || '导入的审查工程'),
     category: ['auto', 'food', 'pet'].includes(source.category) ? source.category : 'auto',
+    reviewCategory: ['food', 'pet'].includes(source.reviewCategory) ? source.reviewCategory : undefined,
+    revisionKey: typeof source.revisionKey === 'string' ? source.revisionKey : undefined,
+    revision: restoreRevision(source.revision, pages),
     formula: source.formula ?? undefined,
     patentReview: source.patentReview ?? undefined,
     issues: Array.isArray(source.issues) ? source.issues : [],
